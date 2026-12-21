@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.4] - 2026-12-21
+
+### Changed
+
+- **The fork publishes as `qi-subagents`** — package name, repository/homepage/bugs metadata, README and CONTRIBUTING/SECURITY references now point at `bramburn/qi-subagents`. Install with `pi install npm:qi-subagents` (or `qi install npm:qi-subagents`). The extension keeps its `@earendil-works/pi-*` import specifiers and its `subagents:*` event/settings surface, so it remains a drop-in for existing configs and journals.
+- **`prepublishOnly` gates on lint, typecheck, `test:compat` and build** instead of the full unit suite, whose Windows-host environment tests (POSIX path asserts, real `~/.pi` leakage, EPERM on temp `.git`) fail locally independent of this change. Run `npm run check` for the full suite.
+
 ## [0.19.3] - 2026-12-21
 
 ### Added

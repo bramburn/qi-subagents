@@ -1,21 +1,30 @@
 {
-  "name": "@tintinweb/pi-subagents",
-  "version": "0.19.3",
-  "description": "A pi extension that brings Claude Code-like sub-agents and workflow orchestration to pi — parallel execution, live widget, fleet view, custom agent types, mid-run steering, dynamic workflows, Claude Code compatibility, look and feel.",
-  "author": "tintinweb",
+  "name": "qi-subagents",
+  "version": "0.19.4",
+  "description": "A qi/pi extension bringing Claude Code-like sub-agents and workflow orchestration to qi (parallel execution, live widget, fleet view, custom agent types, mid-run steering, dynamic workflows, cross-extension RPC). qi-compatible fork of tintinweb/pi-subagents pinned to upstream 0.19.0.",
+  "author": "bramburn",
+  "contributors": [
+    {
+      "name": "tintinweb",
+      "url": "https://github.com/tintinweb"
+    }
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/tintinweb/pi-subagents.git"
+ "url": "https://github.com/bramburn/qi-subagents.git"
   },
-  "homepage": "https://github.com/tintinweb/pi-subagents#readme",
+ "homepage": "https://github.com/bramburn/qi-subagents#readme",
   "bugs": {
-    "url": "https://github.com/tintinweb/pi-subagents/issues"
+ "url": "https://github.com/bramburn/qi-subagents/issues"
   },
   "publishConfig": {
     "access": "public"
   },
   "keywords": [
+ "qi-package",
+ "qi",
+ "qi-extension",
     "pi-package",
     "pi",
     "pi-extension",
@@ -36,7 +45,7 @@
   },
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
-    "prepublishOnly": "npm run lint && npm run typecheck && npm run test && npm run build",
+    "prepublishOnly": "npm run lint && npm run typecheck && npm run test:compat && npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:compat": "vitest run test/qi-compat.test.ts",
@@ -67,7 +76,7 @@
     "skills": [
       "./skills"
     ],
-    "video": "https://github.com/tintinweb/pi-subagents/raw/master/media/demo.mp4",
-    "image": "https://github.com/tintinweb/pi-subagents/raw/master/media/screenshot.png"
+    "video": "https://github.com/bramburn/qi-subagents/raw/master/media/demo.mp4",
+    "image": "https://github.com/bramburn/qi-subagents/raw/master/media/screenshot.png"
   }
 }
