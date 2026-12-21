@@ -70,6 +70,12 @@ plumbing in the child-session code.
 `test/qi-compat.test.ts` names each of these as a blocked shape so the failure message says
 why, not just where.
 
+One upstream assumption does hold: qi 0.85's manifest reader understands `pi.skills`
+(`packages/coding-agent/src/core/pi-manifest.ts`), so the bundled `workflow-authoring` skill
+is listed on qi. `deferred` exposure is still impossible — 0.85 has no `tool_search` and no
+`exposure` field on `ToolDefinition` — so the tool always carries its own text rather than
+being loaded on demand.
+
 ## Upgrade checklist
 
 For any upstream pick, before it lands on `qi-0.19.0`:

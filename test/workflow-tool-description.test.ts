@@ -32,6 +32,7 @@ import {
  WORKFLOW_SKILL_PATH,
  workflowToolDescription,
 } from "../src/workflow/tool-description.js";
+import { WORKER_SOURCE } from "../src/workflow/worker-source.js";
 
 const description = fullWorkflowToolDescription;
 const workerSource = readFileSync(
@@ -177,8 +178,9 @@ describe("workflowToolExposure picks where the reference lives", () => {
 	const skillDescription = compactWorkflowToolDescription;
 
 	it("defaults to the inline reference", () => {
-		expect(workflowToolDescription(undefined)).toBe(fullWorkflowToolDescription);
-		expect(workflowToolDescription("inline")).toBe(fullWorkflowToolDescription);
+		expect(workflowToolDescription(undefined)).toBe(workflowToolDescription("inline"));
+		expect(workflowToolDescription("inline")).toContain(fullWorkflowToolDescription);
+		expect(workflowToolDescription("inline")).toContain("Do not load the");
 	});
 
 	it("keeps the inline text large and the skill text small", () => {
@@ -233,6 +235,34 @@ describe("the skill file it points at", () => {
 		expect(body).toContain(`at most ${WORKFLOW_ITEM_CAP} items`);
 		expect(body).toContain("min(16, available CPUs - 2)");
 	});
+
+	it("keeps every agent() option and global in both the inline text and the skill", () => {
+		// The runnable reference lives twice: the inline tool description and the
+		// shipped skill file. Parse the option list out of the worker itself so a
+		// new option cannot land in the runtime while both copies stay silent.
+		const block = WORKER_SOURCE.match(/const AGENT_OPTIONS = \[(.*?)\];/s)?.[1] ?? "";
+		const options = [...block.matchAll(/"(\w+)"/g)].map(m => m[1]);
+		expect(options.length).toBeGreaterThanOrEqual(10);
+		for (const option of options) {
+			expect(description, `agent() opts.${option} missing from the inline description`).toContain(
+				option,
+			);
+			expect(body, `agent() opts.${option} missing from the skill`).toContain(option);
+		}
+		for (const global of [
+			"parallel",
+			"pipeline",
+			"phase",
+			"log",
+			"agentError",
+			"setTimeout",
+			"clearTimeout",
+			"budget",
+			"args",
+		]) {
+			expect(body, `global ${global} missing from the skill`).toContain(global);
+		}
+	});
 });
 
 describe("an unknown stored exposure clamps to inline", () => {
@@ -251,7 +281,7 @@ describe("an unknown stored exposure clamps to inline", () => {
 			);
 			const loaded = loadSettings(dir);
 			expect(loaded.workflowToolExposure).toBeUndefined();
-			expect(workflowToolDescription(loaded.workflowToolExposure)).toBe(fullWorkflowToolDescription);
+			expect(workflowToolDescription(loaded.workflowToolExposure)).toBe(workflowToolDescription(undefined));
 		} finally {
 			process.env.PI_CODING_AGENT_DIR = previous;
 			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;

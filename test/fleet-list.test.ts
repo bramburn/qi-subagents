@@ -10,6 +10,7 @@ import {
   type FleetWorkflow,
   formatFleetElapsed,
   formatFleetTokens,
+  formatProgressBar,
 } from "../src/ui/fleet-list.js";
 
 // ---- Key sequences (see node_modules/@earendil-works/pi-tui/dist/keys.js) ----
@@ -107,6 +108,7 @@ function makeWorkflow(over: Partial<FleetWorkflow> = {}): FleetWorkflow {
     status: "running",
     doneCount: 1,
     totalCount: 3,
+    phase: "",
     startedAt: Date.now() - 32_000,
     tokens: 26_400,
     ...over,
@@ -661,7 +663,7 @@ describe("FleetList workflow rows", () => {
     const h = harness([makeRecord({ id: "a1", description: "one" })]);
     h.setWorkflows([makeWorkflow()]);
 
-    const rows = h.render().map(plain).filter(row => row.trim() !== "");
+    const rows = h.render(200).map(plain).filter(row => row.trim() !== "");
     const run = rows.find(row => row.includes("audit-src"))!;
     const agent = rows.findIndex(row => row.includes("one"));
     expect(run).toContain("workflow");
@@ -674,7 +676,32 @@ describe("FleetList workflow rows", () => {
   it("agrees with itself about a single-agent run", () => {
     const h = harness([]);
     h.setWorkflows([makeWorkflow({ doneCount: 1, totalCount: 1 })]);
-    expect(h.render().map(plain).join("\n")).toContain("1/1 agent ");
+    expect(h.render(200).map(plain).join("\n")).toContain("1/1 agents ");
+  });
+
+  it("labels the row, shows the progress bar, count and active phases", () => {
+    // Labelled like an agent's type; 1/3 of 20 cells rounds to 7, and the count
+    // follows the bar rather than heading the flush-right stats.
+    const h = harness([]);
+    h.setWorkflows([makeWorkflow({ doneCount: 1, totalCount: 3, phase: "Reviewing (2/3)" })]);
+    const run = h.render(200).map(plain).find(row => row.includes("audit-src"))!;
+    expect(run).toContain("workflow audit-src");
+    expect(run).toContain(`${"▰".repeat(7)}${"▱".repeat(13)} 1/3 agents · Reviewing (2/3) `);
+    expect(run).not.toContain("1/3 · ");
+    expect(run).toContain("26.4k tokens");
+  });
+
+  it("names the active phases after the count, and omits them when idle", () => {
+    const idle = harness([]);
+    idle.setWorkflows([makeWorkflow()]);
+    const row = idle.render(200).map(plain).find(row => row.includes("audit-src"))!;
+    expect(row).toContain("1/3 agents ");
+    expect(row).not.toContain("agents · ");
+  });
+
+  it("formats the progress bar with an all-empty bar when no agents ran", () => {
+    expect(formatProgressBar(0, 0)).toEqual({ filled: "", empty: "▱".repeat(20) });
+    expect(formatProgressBar(2, 3)).toEqual({ filled: "▰".repeat(13), empty: "▱".repeat(7) });
   });
 
   it("hides the run's own agents — the run is the row that represents them", () => {

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-20
+
+### Added
+
+- **Workflow progress goes live** — a running workflow's inline card now redraws on progress (once per second in fullscreen, once when the run ends in either renderer) instead of freezing on its first frame, and the fleet list row shows the `workflow` label, a progress bar, `n/m agents` and the phases currently in flight.
+- **`inline` exposure tells the model not to load the skill** — qi lists the bundled `workflow-authoring` skill once `pi.skills` is declared, so the inline description now carries the same "do not load" notice upstream does; without it a model could read the 18 KB skill on top of the 20 KB inline reference.
+- A drift test asserts every `agent()` option name in the worker and the script globals appear in both the inline description and the skill file.
+
 ## [0.19.1] - 2026-12-20
 
 Fork release: upstream 0.19.0 plus selected fixes from 0.20–0.27 that do not need the pi 1.x API, because the host is qi on the pi 0.85 lineage. See `COMPATIBILITY.md`.
