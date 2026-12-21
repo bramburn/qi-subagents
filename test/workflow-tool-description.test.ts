@@ -15,15 +15,23 @@
  * the prose fails here, which is the point.
  */
 
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { loadSettings } from "../src/settings.js";
 import {
   WORKFLOW_AGENT_CAP,
   WORKFLOW_ITEM_CAP,
   workflowConcurrency,
 } from "../src/workflow/runtime.js";
-import { fullWorkflowToolDescription } from "../src/workflow/tool-description.js";
+import {
+ compactWorkflowToolDescription,
+ fullWorkflowToolDescription,
+ WORKFLOW_SKILL_PATH,
+ workflowToolDescription,
+} from "../src/workflow/tool-description.js";
 
 const description = fullWorkflowToolDescription;
 const workerSource = readFileSync(
@@ -155,4 +163,99 @@ describe("rendering", () => {
     // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal placeholder is the subject under test
     expect(description).toContain("${f.title}");
   });
+});
+
+/**
+ * `workflowToolExposure`: the same reference, either in the tool description
+ * (`inline`, the default) or behind a pointer at the bundled skill (`skill`,
+ * several thousand tokens lighter per session). The sizes are pinned as floors
+ * and ceilings, not exact strings: a reworded sentence is fine, silently
+ * re-inlining the reference — which would undo the whole point of the setting —
+ * is not.
+ */
+describe("workflowToolExposure picks where the reference lives", () => {
+	const skillDescription = compactWorkflowToolDescription;
+
+	it("defaults to the inline reference", () => {
+		expect(workflowToolDescription(undefined)).toBe(fullWorkflowToolDescription);
+		expect(workflowToolDescription("inline")).toBe(fullWorkflowToolDescription);
+	});
+
+	it("keeps the inline text large and the skill text small", () => {
+		expect(fullWorkflowToolDescription.length).toBeGreaterThan(10_000);
+		expect(skillDescription.length).toBeLessThan(4_000);
+	});
+
+	it("points at the shipped skill by absolute path", () => {
+		expect(skillDescription).toContain(WORKFLOW_SKILL_PATH);
+		expect(isAbsolute(WORKFLOW_SKILL_PATH)).toBe(true);
+	});
+
+	it("still carries the opt-in rule, the meta rules and the roster", () => {
+		// The one thing a model cannot get from a file it has not opened: whether
+		// it is allowed to call the tool at all.
+		expect(skillDescription).toContain("ONLY call this tool when the user has explicitly opted");
+		expect(skillDescription).toContain("PURE LITERAL");
+		expect(skillDescription).toContain("{{typeList}}");
+	});
+
+	it("leaves the pointer out of the inline text", () => {
+		expect(fullWorkflowToolDescription).not.toContain(WORKFLOW_SKILL_PATH);
+	});
+});
+
+describe("the skill file it points at", () => {
+	const body = readFileSync(WORKFLOW_SKILL_PATH, "utf8");
+
+	it("exists, is not empty, and carries pi's frontmatter", () => {
+		expect(existsSync(WORKFLOW_SKILL_PATH)).toBe(true);
+		expect(body.startsWith("---\n")).toBe(true);
+		const frontmatter = body.slice(4, body.indexOf("\n---\n", 4));
+		expect(frontmatter).toContain("name: workflow-authoring");
+		expect(frontmatter).toContain("description: ");
+		// A stub would satisfy "exists"; the reference has to be worth loading.
+		expect(body.length).toBeGreaterThan(5_000);
+	});
+
+	it("documents the globals this branch provides, and nothing it does not", () => {
+		// `agentError` was ported from upstream, so the reference names it and
+		// says how a portable script checks for it.
+		expect(body).toContain("agentError");
+		expect(body).toContain("typeof agentError");
+		// No Ajv here: schemas are validated by this branch's own walker.
+		expect(body).not.toContain("Ajv");
+		// And no deferred exposure: qi 0.85 has no tool_search to load the tool with.
+		expect(body).not.toContain("deferred");
+	});
+
+	it("documents the caps the runtime actually applies", () => {
+		expect(body).toContain(`capped at ${WORKFLOW_AGENT_CAP}`);
+		expect(body).toContain(`at most ${WORKFLOW_ITEM_CAP} items`);
+		expect(body).toContain("min(16, available CPUs - 2)");
+	});
+});
+
+describe("an unknown stored exposure clamps to inline", () => {
+	it("is dropped at load, so the default stays in force", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-wf-exposure-"));
+		const previous = process.env.PI_CODING_AGENT_DIR;
+		// The global file is read too, so it is redirected: otherwise a real
+		// ~/.pi/agent/subagents.json could decide this test's outcome.
+		process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-wf-exposure-global-"));
+		try {
+			mkdirSync(join(dir, ".pi"), { recursive: true });
+			// `deferred` is upstream's third mode; this branch cannot honour it.
+			writeFileSync(
+				join(dir, ".pi", "subagents.json"),
+				JSON.stringify({ workflowToolExposure: "deferred" }),
+			);
+			const loaded = loadSettings(dir);
+			expect(loaded.workflowToolExposure).toBeUndefined();
+			expect(workflowToolDescription(loaded.workflowToolExposure)).toBe(fullWorkflowToolDescription);
+		} finally {
+			process.env.PI_CODING_AGENT_DIR = previous;
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

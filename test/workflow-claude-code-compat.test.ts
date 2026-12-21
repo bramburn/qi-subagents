@@ -12,7 +12,12 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { runWorkflow, type WorkflowHost } from "../src/workflow/runtime.js";
+import {
+  runWorkflow,
+  type WorkflowHost,
+  type WorkflowSpawnRequest,
+  type WorkflowSpawnResult,
+} from "../src/workflow/runtime.js";
 
 /** Claude Code's canonical review-changes example, verbatim from its tool description. */
 const CC_SCRIPT = `export const meta = {
@@ -90,4 +95,180 @@ describe("the other Claude Code globals", () => {
 
     expect((await runWorkflow({ script, host })).value).toBe(42);
   });
+});
+
+describe("pipeline() ends an item at a null", () => {
+  it("does not feed a null stage result into the next stage", async () => {
+    const calls: WorkflowSpawnRequest[] = [];
+    const host: WorkflowHost = {
+      async spawnAgent(request) {
+        calls.push(request);
+        return { ok: true, text: `ok:${request.prompt}` };
+      },
+      abortAgent() {},
+    };
+
+    // Claude Code stops the chain at a null rather than spending the next
+    // stage on "verify null", so the second stage only ever sees "keep".
+    const script = [
+      'export const meta = { name: "null-stage", description: "d" };',
+      'return await pipeline(["skip", "keep"],',
+      '  async (value) => (value === "skip" ? null : value),',
+      '  async (value) => agent("verify " + value),',
+      ");",
+    ].join("\n");
+
+    const result = await runWorkflow({ script, host });
+    expect(result.status).toBe("completed");
+    expect(result.value).toEqual([null, "ok:verify keep"]);
+    expect(calls.map(c => c.prompt)).toEqual(["verify keep"]);
+  });
+});
+
+describe("agent() options as Claude Code writes them", () => {
+  const collect = () => {
+    const calls: WorkflowSpawnRequest[] = [];
+    const host: WorkflowHost = {
+      async spawnAgent(request): Promise<WorkflowSpawnResult> {
+        calls.push(request);
+        return { ok: true, text: "ok" };
+      },
+      abortAgent() {},
+    };
+    return { calls, host };
+  };
+  const meta = 'export const meta = { name: "opts", description: "d" };\n';
+
+  it("reads effort case-insensitively, takes med for medium and an empty value as unset", async () => {
+    const { calls, host } = collect();
+    const script =
+      meta +
+      'await agent("a", { effort: "High" });\nawait agent("b", { effort: "med" });\nawait agent("c", { effort: "" });\nreturn null;';
+
+    const result = await runWorkflow({ script, host });
+    expect(result.status).toBe("completed");
+    expect(calls.map(c => c.effort)).toEqual(["high", "medium", undefined]);
+  });
+
+  it("still refuses an unknown effort, naming the accepted levels", async () => {
+    const { calls, host } = collect();
+    const result = await runWorkflow({ script: `${meta}return await agent("a", { effort: "turbo" });`, host });
+    expect(result.status).toBe("failed");
+    expect(result.error).toBe(
+      "agent() opts.effort must be one of: minimal, low, medium, high, xhigh, max."
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it("carries disallowedTools deduped and sorted, and reads [] as unset", async () => {
+    const { calls, host } = collect();
+    const script =
+      meta +
+      'await agent("a", { disallowedTools: ["Write", "Bash", "Write"] });\nawait agent("b", { disallowedTools: [] });\nreturn null;';
+
+    const result = await runWorkflow({ script, host });
+    expect(result.status).toBe("completed");
+    expect(calls[0].disallowedTools).toEqual(["Bash", "Write"]);
+    expect(calls[1].disallowedTools).toBeUndefined();
+  });
+
+  for (const [name, value, got] of [
+    ["a string", "'Bash'", "string"],
+    ["a padded entry", "[' Bash']", "an array with non-string, empty, or whitespace-padded entries"],
+    ["an empty entry", "['']", "an array with non-string, empty, or whitespace-padded entries"],
+  ] as const) {
+    it(`refuses disallowedTools given ${name}`, async () => {
+      const { calls, host } = collect();
+      const result = await runWorkflow({
+        script: `${meta}return await agent("a", { disallowedTools: ${value} });`,
+        host,
+      });
+      expect(result.status).toBe("failed");
+      expect(result.error).toBe(
+        `agent() opts.disallowedTools must be an array of non-empty tool-name strings (e.g. ['Bash', 'Write']); got ${got}. Refusing the spawn rather than running it un-narrowed.`
+      );
+      expect(calls).toHaveLength(0);
+    });
+  }
+
+  it("refuses disallowedTools together with resume", async () => {
+    const { host } = collect();
+    const result = await runWorkflow({
+      script: `${meta}return await agent("a", { resume: "x", disallowedTools: ["Bash"] });`,
+      host,
+    });
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("opts.resume and opts.disallowedTools are mutually exclusive");
+  });
+});
+
+describe("setTimeout and clearTimeout", () => {
+  const host: WorkflowHost = {
+    async spawnAgent() {
+      return { ok: true, text: "ok" };
+    },
+    abortAgent() {},
+  };
+
+  it("paces work, drops a cleared timer, and swallows a callback that throws", async () => {
+    const script = [
+      'export const meta = { name: "timers", description: "d" };',
+      "const seen = [];",
+      'const cancelled = setTimeout(() => seen.push("cancelled"), 1);',
+      "clearTimeout(cancelled);",
+      // A timer cannot fail a run that has already moved past the line that
+      // armed it, whether it throws or, being async, rejects.
+      'setTimeout(() => { throw new Error("ignored"); }, 1);',
+      'setTimeout(async () => { throw new Error("ignored too"); }, 1);',
+      'await new Promise(resolve => setTimeout(() => { seen.push("fired"); resolve(); }, "5"));',
+      "return { seen, id: typeof cancelled };",
+    ].join("\n");
+
+    const result = await runWorkflow({ script, host });
+    expect(result.status).toBe("completed");
+    expect(result.value).toEqual({ seen: ["fired"], id: "number" });
+  });
+
+  it("validates the callback rather than arming a timer that can never fire", async () => {
+    const result = await runWorkflow({
+      script: 'export const meta = { name: "timers", description: "d" };\nreturn setTimeout("nope", 1);',
+      host,
+    });
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("setTimeout(callback, ms) expects a function.");
+  });
+});
+
+describe("strict mode, as Claude Code runs it", () => {
+	const host: WorkflowHost = {
+		async spawnAgent() {
+			return { ok: true, text: "ok" };
+		},
+		abortAgent() {},
+	};
+
+	it("refuses a script that assigns to an undeclared name", async () => {
+		const script = [
+			'export const meta = { name: "strict", description: "d" };',
+			// Sloppy mode would create a global here, which the journal cannot
+			// replay and the next call would read by accident.
+			"undeclaredValue = 1;",
+			"return { ok: true };",
+		].join("\n");
+
+		const result = await runWorkflow({ script, host });
+		expect(result.error).toMatch(/undeclaredValue/);
+	});
+
+	it("keeps `this` undefined in a plain function called from a stage", async () => {
+		const script = [
+			'export const meta = { name: "strict-this", description: "d" };',
+			"function whoami() { return this === undefined; }",
+			"return { strict: whoami() };",
+		].join("\n");
+
+		const result = await runWorkflow({ script, host });
+		expect(result.error).toBeUndefined();
+		expect(result.value).toEqual({ strict: true });
+	});
 });

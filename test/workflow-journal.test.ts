@@ -11,6 +11,7 @@
  * prove that everything from there on is spawned for real.
  */
 
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,6 +68,19 @@ describe("journalKey", () => {
       journalKey({ ...base, label: "one" }),
     ]);
     expect(keys.size).toBe(7);
+  });
+
+  it("keys disallowedTools only when present, so older journals still replay", () => {
+    // The slot is conditional like the schema one: an unconditional slot would
+    // re-key every entry already on disk and throw away every recorded answer.
+    const legacy = createHash("sha256")
+      .update(JSON.stringify(["a", null, null, null, null, null, null, null]))
+      .digest("hex");
+    expect(journalKey({ prompt: "a" })).toBe(legacy.slice(0, 32));
+    expect(journalKey({ prompt: "a", disallowedTools: ["Bash"] })).not.toBe(journalKey({ prompt: "a" }));
+    expect(journalKey({ prompt: "a", disallowedTools: ["Bash"] })).not.toBe(
+      journalKey({ prompt: "a", disallowedTools: ["Write"] })
+    );
   });
 
   it("ignores which phase the row is filed under", () => {
@@ -141,6 +155,20 @@ describe("replay", () => {
     expect(result.value).toEqual(["live:first", "live:second"]);
     expect(result.replayedCount).toBe(2);
     expect(second.calls, "a full cache hit must not reach the manager at all").toHaveLength(0);
+  });
+
+  it("re-spawns a call whose disallowedTools changed", async () => {
+    // A cached answer produced with Bash available is not an answer for a run
+    // that took Bash away.
+    const first = recorder();
+    await run('return await agent("audit");', { host: stubHost().host, journal: first });
+
+    const second = stubHost();
+    const narrowed = 'return await agent("audit", { disallowedTools: ["Bash"] });';
+    const result = await run(narrowed, { host: second.host, journal: { entries: first.entries } });
+
+    expect(result.replayedCount).toBe(0);
+    expect(second.calls.map(c => c.disallowedTools)).toEqual([["Bash"]]);
   });
 
   it("runs live from the first changed call, and no earlier", async () => {

@@ -87,6 +87,13 @@ let nextCallId = 1;
 const pendingCalls = new Map();
 
 /**
+ * Label → why the most recent agent() call under it failed, for
+ * \`agentError(label)\`. Per worker, so a nested workflow shares it the way it
+ * shares resume labels; a success under the label clears it.
+ */
+const agentErrors = new Map();
+
+/**
  * Output tokens this run has spent, as last reported by the host.
  *
  * A mirror, not a tally: every response carries the host's current total, so
@@ -114,6 +121,12 @@ port.on("message", function (message) {
   if (!waiter) return;
   pendingCalls.delete(message.callId);
   if (message.ok) {
+    // Before resolving, so the script can read the reason as soon as agent()
+    // hands it the null.
+    if (typeof message.agentLabel === "string") {
+      if (message.value === null && typeof message.error === "string") agentErrors.set(message.agentLabel, message.error);
+      else agentErrors.delete(message.agentLabel);
+    }
     waiter.resolve(message.value);
     return;
   }
@@ -312,6 +325,44 @@ function optionalText(value, what) {
 const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /**
+ * \`opts.effort\`, read for compatibility with Claude Code: empty means unset, case does not
+ * matter, \`med\` means \`medium\`. An unknown level still throws here where
+ * Claude Code drops it to the default — the same typo guard unknown option
+ * keys get.
+ */
+function normalizeEffort(value) {
+  if (value === undefined || value === null || value === "") return undefined;
+  const lower = String(value).toLowerCase();
+  const level = lower === "med" ? "medium" : lower;
+  if (EFFORT_LEVELS.indexOf(level) === -1) {
+    throw new Error("agent() opts.effort must be one of: " + EFFORT_LEVELS.join(", ") + ".");
+  }
+  return level;
+}
+
+/**
+ * \`opts.disallowedTools\`, validated for compatibility with Claude Code: a
+ * malformed list refuses the spawn rather than running it un-narrowed. Empty
+ * means unset; otherwise deduped and sorted, so the journal key does not
+ * depend on the order the script listed them in.
+ */
+function normalizeDisallowedTools(value) {
+  if (value === undefined) return undefined;
+  const malformed = function (entry) {
+    return typeof entry !== "string" || entry === "" || entry !== entry.trim();
+  };
+  if (!Array.isArray(value) || value.some(malformed)) {
+    throw new Error(
+      "agent() opts.disallowedTools must be an array of non-empty tool-name strings (e.g. ['Bash', 'Write']); got "
+        + (Array.isArray(value) ? "an array with non-string, empty, or whitespace-padded entries" : typeof value)
+        + ". Refusing the spawn rather than running it un-narrowed."
+    );
+  }
+  if (value.length === 0) return undefined;
+  return Array.from(new Set(value)).sort();
+}
+
+/**
  * Every option \`agent()\` understands.
  *
  * Checked rather than ignored, because the alternative is the worst failure a
@@ -331,6 +382,7 @@ const AGENT_OPTIONS = [
   "resume",
   "effort",
   "schema",
+  "disallowedTools",
 ];
 
 /** Claude Code options this runtime does not have, and why. */
@@ -379,6 +431,12 @@ function makeScope(name, depth) {
   };
   scope.workflow = function (ref, args) {
     return workflowIn(scope, ref, args);
+  };
+  scope.parallel = function (thunks) {
+    return parallelIn(scope, thunks);
+  };
+  scope.pipeline = function (items) {
+    return pipelineIn(scope, items, Array.prototype.slice.call(arguments, 1));
   };
   scope.console = makeConsole(scope);
   return scope;
@@ -430,6 +488,12 @@ function logIn(scope, message) {
   emit({ type: "workflow_log", message: logPrefix(scope) + describe(message) });
 }
 
+/** A slot that dropped to null: a log line now, and a \`<failures>\` line in the notification. */
+function reportFailure(scope, line) {
+  logIn(scope, line);
+  port.postMessage({ type: "failure", message: logPrefix(scope) + line });
+}
+
 function makeConsole(scope) {
   const write = function () {
     const parts = [];
@@ -466,7 +530,8 @@ async function agentIn(scope, prompt, opts) {
   }
   const gate = optionalText(options.gate, "agent() opts.gate");
   const resume = optionalText(options.resume, "agent() opts.resume");
-  const effort = optionalText(options.effort, "agent() opts.effort");
+  const effort = normalizeEffort(options.effort);
+  const disallowedTools = normalizeDisallowedTools(options.disallowedTools);
   const schema = options.schema;
   if (schema !== undefined) {
     if (typeof schema !== "object" || schema === null || Array.isArray(schema)) {
@@ -476,9 +541,6 @@ async function agentIn(scope, prompt, opts) {
     // journal key nor the tool's parameters can survive. Same check the return
     // value gets.
     checkBoundary(schema, "agent() opts.schema");
-  }
-  if (effort !== undefined && EFFORT_LEVELS.indexOf(effort) === -1) {
-    throw new Error("agent() opts.effort must be one of: " + EFFORT_LEVELS.join(", ") + ".");
   }
 
   // resume revives a child that already exists, so anything describing how to
@@ -504,6 +566,11 @@ async function agentIn(scope, prompt, opts) {
     if (effort !== undefined) {
       throw new Error(
         "agent() opts.resume and opts.effort are mutually exclusive: a resumed agent keeps the reasoning effort it was started with."
+      );
+    }
+    if (disallowedTools !== undefined) {
+      throw new Error(
+        "agent() opts.resume and opts.disallowedTools are mutually exclusive: a resumed agent keeps the tool set it was started with."
       );
     }
     if (schema !== undefined) {
@@ -535,6 +602,7 @@ async function agentIn(scope, prompt, opts) {
     resume: resume,
     effort: effort,
     schema: schema,
+    disallowedTools: disallowedTools,
   });
   if (result === undefined || result === null) return null;
   if (schema === undefined) return result;
@@ -554,7 +622,7 @@ async function agentIn(scope, prompt, opts) {
  * of them have settled. A thunk that throws resolves to null rather than
  * failing its siblings — the script filters, it does not try/catch.
  */
-async function parallel(thunks) {
+async function parallelIn(scope, thunks) {
   const list = toList(thunks, "parallel(thunks)");
   for (let i = 0; i < list.length; i++) {
     if (typeof list[i] !== "function") {
@@ -562,11 +630,12 @@ async function parallel(thunks) {
     }
   }
   const settled = await Promise.all(
-    list.map(async function (thunk) {
+    list.map(async function (thunk, index) {
       try {
         return await thunk();
       } catch (error) {
         if (isFatal(error)) throw error;
+        reportFailure(scope, "parallel[" + index + "] failed: " + describe(error));
         return null;
       }
     })
@@ -581,9 +650,11 @@ async function parallel(thunks) {
  * the stages that latency is measured in minutes.
  *
  * A stage that throws drops that item to null and skips its remaining stages.
+ * A stage that *returns* null ends the item's chain too — the next stage would
+ * otherwise spend an agent on "verify null" — and so does a null item.
  * Every stage sees (previousResult, originalItem, index).
  */
-async function pipeline(items, ...stages) {
+async function pipelineIn(scope, items, stages) {
   const list = toList(items, "pipeline(items, ...stages)");
   for (let i = 0; i < stages.length; i++) {
     if (typeof stages[i] !== "function") {
@@ -593,11 +664,12 @@ async function pipeline(items, ...stages) {
   const settled = await Promise.all(
     list.map(async function (item, index) {
       let value = item;
-      for (let s = 0; s < stages.length; s++) {
+      for (let s = 0; s < stages.length && value !== null; s++) {
         try {
           value = await stages[s](value, item, index);
         } catch (error) {
           if (isFatal(error)) throw error;
+          reportFailure(scope, "pipeline[" + index + "] failed: " + describe(error));
           return null;
         }
       }
@@ -681,7 +753,11 @@ async function workflowIn(scope, nameOrRef, args) {
       // \`meta\` is deliberately not a parameter: the body still opens with its
       // own \`const meta = { ... }\` (extractMeta strips only the \`export\`), so a
       // parameter of that name would collide with it.
-      "(async (agent, phase, log, workflow, console, args) => {" + PRELUDE + "\\n" + loaded.body + "\\n})",
+      // Strict mode, as in Claude Code: a script that assigns to an undeclared
+ // name fails at the line that did it instead of creating a global that
+ // outlives the call. PRELUDE stays on this line so body still lands on
+ // line 2, which is what lineOffset: -1 below undoes.
+ "(async (agent, phase, log, workflow, console, args, parallel, pipeline) => {'use strict';" + PRELUDE + "\\n" + loaded.body + "\\n})",
       { filename: "workflow:" + loaded.name + ".js", lineOffset: -1 }
     );
     run = compiled.runInContext(realmContext);
@@ -689,7 +765,9 @@ async function workflowIn(scope, nameOrRef, args) {
     throw new Error('workflow("' + label + '"): ' + describe(error));
   }
 
-  const value = await run(child.agent, child.phase, child.log, child.workflow, child.console, args);
+  const value = await run(
+    child.agent, child.phase, child.log, child.workflow, child.console, args, child.parallel, child.pipeline
+  );
   checkBoundary(value, 'the result of workflow("' + label + '")');
   return value;
 }
@@ -721,22 +799,77 @@ function makeBudget() {
   };
 }
 
+/**
+ * The \`setTimeout\` / \`clearTimeout\` globals, for compatibility with Claude
+ * Code scripts: the delay coerced to a number, ids rather than handles, and a
+ * callback that throws — or, being async, rejects — swallowed rather than
+ * failing the run. A callback that surfaced an error would abort a run that
+ * has already moved on past the line that armed it.
+ */
+function makeTimers() {
+  const handles = new Map();
+  let nextId = 1;
+  return {
+    setTimeout: function (callback, ms) {
+      if (typeof callback !== "function") {
+        throw new TypeError("setTimeout(callback, ms) expects a function.");
+      }
+      const id = nextId++;
+      handles.set(
+        id,
+        setTimeout(function () {
+          handles.delete(id);
+          // Through a promise, so an async callback's rejection is caught too
+          // rather than surfacing as an unhandled rejection in the worker.
+          Promise.resolve().then(callback).catch(function () {});
+        }, Number(ms) || 0)
+      );
+      return id;
+    },
+    clearTimeout: function (id) {
+      const handle = handles.get(id);
+      if (handle === undefined) return;
+      handles.delete(id);
+      clearTimeout(handle);
+    },
+    // Called once the run is decided: a timer still armed then could only
+    // emit progress for a run the host has stopped listening to, and holding
+    // one open is the difference between a settled run and a worker that will
+    // not exit.
+    cancelAll: function () {
+      for (const handle of handles.values()) clearTimeout(handle);
+      handles.clear();
+    },
+  };
+}
+
 /* ------------------------------------------------------------------ *
  * Run
  * ------------------------------------------------------------------ */
 
 async function main() {
   rootScope = makeScope(undefined, 0);
+  const timers = makeTimers();
   const sandbox = {
     agent: rootScope.agent,
-    parallel: parallel,
-    pipeline: pipeline,
+    parallel: rootScope.parallel,
+    pipeline: rootScope.pipeline,
     phase: rootScope.phase,
     log: rootScope.log,
     workflow: rootScope.workflow,
     budget: makeBudget(),
     console: rootScope.console,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
   };
+  // Read-only: a script that assigned over it would silently read its own
+  // stand-in instead of the host's answer.
+  Object.defineProperty(sandbox, "agentError", {
+    value: function agentError(label) {
+      return agentErrors.get(requireText(label, "agentError(label)"));
+    },
+    enumerable: true,
+  });
   const context = vm.createContext(sandbox, {
     name: "workflow",
     codeGeneration: { strings: false, wasm: false },
@@ -754,15 +887,23 @@ async function main() {
   sandbox.meta = realmParse(workerData.metaJson);
   sandbox.args = workerData.argsJson === undefined ? undefined : realmParse(workerData.argsJson);
 
-  const script = new vm.Script("(async () => {" + PRELUDE + "\\n" + workerData.body + "\\n})()", {
+  const script = new vm.Script("(async () => {'use strict';" + PRELUDE + "\\n" + workerData.body + "\\n})()", {
     filename: "workflow.js",
     // The wrapper adds exactly one line above the body; undo it so a thrown
     // error points at the line the author wrote.
     lineOffset: -1,
   });
 
-  const value = await script.runInContext(context);
-  checkBoundary(value, "the workflow result");
+  let value;
+  try {
+    value = await script.runInContext(context);
+    checkBoundary(value, "the workflow result");
+  } finally {
+    // The run is decided, one way or the other: anything the script armed and
+    // never awaited is dropped rather than allowed to fire into a host that
+    // has already been told the result.
+    timers.cancelAll();
+  }
   flushProgress();
   port.postMessage({
     type: "complete",

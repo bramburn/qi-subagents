@@ -23,10 +23,42 @@
  * Additions with no upstream counterpart: `gate`, `resume`, `effort: "minimal"`,
  * the saved-workflow directories, and the reject-unknown-options guarantee.
  *
+ * Two descriptions, picked by `workflowToolExposure`:
+ * - `inline` (default) is `fullWorkflowToolDescription`: the whole reference,
+ * in the tool description, where the model cannot skip it.
+ * - `skill` is `compactWorkflowToolDescription`: the opt-in rule, the `meta`
+ * rules, one starting pattern, and a pointer at the bundled
+ * `workflow-authoring` skill by absolute path. Several thousand tokens
+ * lighter every session, but the model has to choose to read the file — one
+ * that skips it writes the script without the reference. It also needs a
+ * `read` tool, which is why the pointer is a path and not the skill's name:
+ * a path still works with `--no-skills` or `pi -e <file>`.
+ *
+ * The roster stays in the compact text either way — the skill is a static file
+ * and `{{typeList}}` can only be substituted into this module's strings.
+ *
  * Kept out of index.ts purely for size. `{{placeholder}}` tokens are rendered by
  * the same substitution pass the Agent tool's description uses, so a
  * user-authored override can interpolate the live agent roster.
  */
+
+import { fileURLToPath } from "node:url";
+import type { WorkflowToolExposureMode } from "../settings.js";
+
+/**
+ * The shipped skill, resolved from this module: `src/workflow/` and
+ * `dist/workflow/` both sit two levels below the package root, so one relative
+ * hop reaches `skills/workflow-authoring/SKILL.md` either way — under vitest,
+ * and from the published package.
+ */
+export const WORKFLOW_SKILL_PATH = fileURLToPath(
+ new URL("../../skills/workflow-authoring/SKILL.md", import.meta.url),
+);
+
+/** The one line that stands in for the reference in `skill` mode. */
+const WORKFLOW_SKILL_POINTER =
+ `Before writing a script, load the \`workflow-authoring\` skill (read \`${WORKFLOW_SKILL_PATH}\`) — `
+ + "the workflow authoring reference: script API and gotchas, resume, quality patterns, worked examples.";
 
 /**
  * Rendered with `{{typeList}}` substituted. Keep the prose accurate to what the
@@ -77,9 +109,10 @@ Every script must begin with \`export const meta = {...}\`:
 The \`meta\` object must be a PURE LITERAL — no variables, function calls, spreads, or template interpolation. Required fields: \`name\`, \`description\`. Optional: \`whenToUse\` (shown in the workflow list), \`phases\`. Use the SAME phase titles in meta.phases as in phase() calls — titles are matched exactly; a phase() call with no matching meta entry just gets its own progress group. Add \`model\` to a phase entry when that phase uses a specific model override.
 
 Script body hooks:
-- agent(prompt: string, opts?: {label?: string, phase?: string, schema?: object, model?: string, effort?: string, isolation?: 'worktree', agentType?: string, gate?: string, resume?: string}): Promise<any> — spawn a subagent. Without schema, returns its final text as a string. With schema (a JSON Schema), the subagent is given a StructuredOutput tool built from it and agent() returns the validated object — no parsing needed. A payload that does not match is rejected back to the child, which corrects it; a child that never answers through the tool gets one more prompt and then fails, so the call returns null — filter after every schema stage. Returns null if the user skips the agent mid-run or the subagent dies on a terminal API error after retries (filter with .filter(Boolean)). opts.label overrides the display label. opts.phase explicitly assigns this agent to a progress group (use this inside pipeline()/parallel() stages to avoid races on the global phase() state — same phase string → same group box). opts.model overrides the model for this agent call. Default to omitting it — the agent inherits the main-loop model (the resolved session model), which is almost always correct. Only set it when you're highly confident a different tier fits the task; when unsure, omit. opts.effort overrides the reasoning effort for this agent call ('minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max') — omit to inherit the agent definition's own level, then the parent's; use 'low' for cheap mechanical stages and higher tiers only for the hardest verify/judge stages. opts.isolation: 'worktree' runs the agent in a fresh git worktree — EXPENSIVE (setup time + disk per agent), use ONLY when agents mutate files in parallel and would otherwise conflict; the worktree is removed when the agent settles, its changes preserved on a branch. opts.gate: '<command>' runs a shell command after the agent finishes and requires it to pass — a non-zero exit marks the agent failed and the command's output becomes the error; prefer gate: 'npm test' over asking another agent whether the code looks right. opts.resume: '<label>' continues the child that ran under that label instead of starting fresh, so an iterative loop keeps its context — it cannot be combined with agentType, model, effort, isolation, gate or schema. opts.agentType uses a custom subagent type instead of the default workflow subagent — resolved from the same registry as the Agent tool; composes with schema. Available types:
+- agent(prompt: string, opts?: {label?: string, phase?: string, schema?: object, model?: string, effort?: string, isolation?: 'worktree', disallowedTools?: string[], agentType?: string, gate?: string, resume?: string}): Promise<any> — spawn a subagent. Without schema, returns its final text as a string. With schema (a JSON Schema), the subagent is given a StructuredOutput tool built from it and agent() returns the validated object — no parsing needed. A payload that does not match is rejected back to the child, which corrects it; a child that never answers through the tool gets one more prompt and then fails, so the call returns null — filter after every schema stage. Returns null if the user skips the agent mid-run or the subagent dies on a terminal API error after retries (filter with .filter(Boolean)). opts.label overrides the display label. opts.phase explicitly assigns this agent to a progress group (use this inside pipeline()/parallel() stages to avoid races on the global phase() state — same phase string → same group box). opts.model overrides the model for this agent call. Default to omitting it — the agent inherits the main-loop model (the resolved session model), which is almost always correct. Only set it when you're highly confident a different tier fits the task; when unsure, omit. opts.effort overrides the reasoning effort for this agent call ('minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max') — omit to inherit the agent definition's own level, then the parent's; use 'low' for cheap mechanical stages and higher tiers only for the hardest verify/judge stages. opts.isolation: 'worktree' runs the agent in a fresh git worktree — EXPENSIVE (setup time + disk per agent), use ONLY when agents mutate files in parallel and would otherwise conflict; the worktree is removed when the agent settles, its changes preserved on a branch. opts.gate: '<command>' runs a shell command after the agent finishes and requires it to pass — a non-zero exit marks the agent failed and the command's output becomes the error; prefer gate: 'npm test' over asking another agent whether the code looks right. opts.resume: '<label>' continues the child that ran under that label instead of starting fresh, so an iterative loop keeps its context — it cannot be combined with agentType, model, effort, isolation, gate, schema or disallowedTools. opts.disallowedTools: string[] takes tools away from this agent call, on top of whatever its agent definition already denies; it cannot be combined with resume. opts.agentType uses a custom subagent type instead of the default workflow subagent — resolved from the same registry as the Agent tool; composes with schema. Available types:
+- agentError(label: string): string | undefined — why the most recent agent() call with that label failed (capped at 500 characters), or undefined if it succeeded or none has settled yet. agent() still returns null, so read agentError(label) after a null to report the reason. The label is the one the call ran under (an unlabeled call uses its display label); concurrent calls sharing one overwrite each other, last to settle wins. A skip before the agent starts reads "Skipped by user."; a running agent that was stopped reads its stop reason. A pi-only addition with no Claude Code counterpart — a portable script checks \`typeof agentError === "function"\` first. Every failure is also listed in the completion notification's \`<failures>\` block.
 {{typeList}}
-- pipeline(items, stage1, stage2, ...): Promise<any[]> — run each item through all stages independently, NO barrier between stages. Item A can be in stage 3 while item B is still in stage 1. This is the DEFAULT for multi-stage work. Wall-clock = slowest single-item chain, not sum-of-slowest-per-stage. Every stage callback receives (prevResult, originalItem, index) — use originalItem/index in later stages to label work without threading context through stage 1's return value. A stage that throws drops that item to \`null\` and skips its remaining stages.
+- pipeline(items, stage1, stage2, ...): Promise<any[]> — run each item through all stages independently, NO barrier between stages. Item A can be in stage 3 while item B is still in stage 1. This is the DEFAULT for multi-stage work. Wall-clock = slowest single-item chain, not sum-of-slowest-per-stage. Every stage callback receives (prevResult, originalItem, index) — use originalItem/index in later stages to label work without threading context through stage 1's return value. A stage that throws drops that item to \`null\` and skips its remaining stages. A stage that *returns* null ends the item's chain too, so no agent is ever spent on "verify null".
 - parallel(thunks: Array<() => Promise<any>>): Promise<any[]> — run tasks concurrently. This is a BARRIER: awaits all thunks before returning. A thunk that throws (or whose agent errors) resolves to \`null\` in the result array, so \`.filter(Boolean)\` before using the results; only a fatal run error — a cap breach, or a nested workflow that could not load — propagates instead of being folded into a null. Use ONLY when you genuinely need all results together.
 - log(message: string): void — emit a progress message to the user (shown as a narrator line above the progress tree)
 - phase(title: string): void — start a new phase; subsequent agent() calls are grouped under this title in the progress display
@@ -91,7 +124,7 @@ Any agent() option not listed above is rejected by name at the call.
 
 Subagents are told their final text IS the return value (not a human-facing message), so they return raw data. For structured output, use the schema option — validation happens at the tool-call layer so the model retries on mismatch.
 
-Scripts are plain JavaScript, NOT TypeScript — type annotations (\`: string[]\`), interfaces, and generics fail to parse. The script body runs in an async context — use await directly. Standard JS built-ins (JSON, Math, Array, etc.) are available — EXCEPT \`Date.now()\`/\`Math.random()\`/argless \`new Date()\`, which throw (they would break resume); pass timestamps in via \`args\`, stamp results after the workflow returns, and for randomness vary the agent prompt/label by index. \`eval\` and \`Function(...)\` throw. No filesystem or Node.js API access.
+Scripts are plain JavaScript, NOT TypeScript — type annotations (\`: string[]\`), interfaces, and generics fail to parse. The script body runs in an async context — use await directly. Standard JS built-ins (JSON, Math, Array, etc.) are available — EXCEPT \`Date.now()\`/\`Math.random()\`/argless \`new Date()\`, which throw (they would break resume); pass timestamps in via \`args\`, stamp results after the workflow returns, and for randomness vary the agent prompt/label by index. \`eval\` and \`Function(...)\` throw. No filesystem or Node.js API access. \`setTimeout\`/\`clearTimeout\` exist, so a script that paces work still runs; a callback that throws cannot fail the run.
 
 DEFAULT TO pipeline(). Only reach for a barrier (parallel between stages) when you genuinely need ALL prior-stage results together.
 
@@ -198,3 +231,59 @@ Use this tool for multi-step orchestration where control flow should be determin
 ## Resume
 
 The tool result includes a runId. To resume after a pause, kill, or script edit, relaunch with SubagentWorkflow({scriptPath, resumeFromRunId}) — the longest unchanged prefix of agent() calls returns cached results instantly; the first edited/new call and everything after it runs live. Same script + same args → 100% cache hit. It is a prefix and not a lookup: a later call that still matches is not reused once an earlier one has changed. A journaled failure ends the prefix, so resuming a run that died at agent 5 retries exactly agent 5. Same session only, and the run must have finished — stop it from /agents → Workflows first. Before diagnosing why a completed workflow returned an empty or unexpected result, Read the run's \`<run id>.workflow.jsonl\` beside its script — it records each agent's actual return value; do not assume cached results are non-empty. Date.now()/Math.random()/new Date() are unavailable in scripts (they would break this) — stamp results after the workflow returns, or pass timestamps via args.`;
+
+/**
+ * The `workflowToolExposure: "skill"` description: what decides *whether* to
+ * call the tool, the shape every script must have, one pattern to start from,
+ * and where the rest of the reference lives. Deliberately short — this exists
+ * to move ~4k tokens out of every session's tool spec, so anything that can be
+ * read on demand belongs in the skill, not here. Nothing load-bearing may move
+ * though: the opt-in rule is the one thing a model cannot get from the file it
+ * has not opened yet.
+ */
+export const compactWorkflowToolDescription = `Execute a workflow script that orchestrates multiple subagents deterministically. Workflows run in the background — this tool returns immediately with a task ID, and you are notified when the workflow completes. Use /agents → Workflows to watch live progress.
+
+ONLY call this tool when the user has explicitly opted into multi-agent orchestration. Workflows can spawn dozens of agents and consume a large amount of tokens; the user must request that scale, not have it inferred. Explicit opt-in means one of:
+- The user directly asked you to run a workflow or use multi-agent orchestration in their own words ("use a workflow", "run a workflow", "fan out agents", "orchestrate this with subagents"). The ask must be in the user's words — a task that would merely benefit from a workflow does not count.
+- The user invoked a skill or slash command whose instructions tell you to call SubagentWorkflow.
+- The user asked you to run a specific named or saved workflow.
+
+For any other task — even one that would clearly benefit from parallelism — do NOT call this tool. Use the Agent tool for individual subagents, or briefly describe what a multi-agent workflow could do and how much it would roughly cost, and ask the user whether to run it. Mention they can ask for one with "use a workflow" in a future message to skip the ask.
+
+Every script must begin with \`export const meta = {...}\`: a PURE LITERAL (no variables, calls or interpolation) giving the workflow's \`name\`, a one-line \`description\` (shown in the permission dialog) and optionally \`phases\` — one \`{ title, detail? }\` per phase() call, titles matched exactly. Pass the script inline via \`script\` — do not Write it to a file first, and do not also set the tool's \`name\` input (that selects a saved workflow); it is plain JavaScript, not TypeScript.
+
+The canonical multi-stage pattern — pipeline by default, each dimension verifies as soon as its review completes:
+ export const meta = {
+ name: 'review-changes',
+ description: 'Review changed files across dimensions, verify each finding',
+ phases: [{ title: 'Review' }, { title: 'Verify' }],
+ }
+ const DIMENSIONS = [{key: 'bugs', prompt: '...'}, {key: 'perf', prompt: '...'}]
+ const results = await pipeline(
+ DIMENSIONS,
+ d => agent(d.prompt, {label: \`review:\${d.key}\`, phase: 'Review', schema: FINDINGS_SCHEMA}),
+ review => parallel(review.findings.map(f => () =>
+ agent(\`Adversarially verify: \${f.title}\`, {label: \`verify:\${f.file}\`, phase: 'Verify', schema: VERDICT_SCHEMA})
+ .then(v => ({...f, verdict: v}))
+ ))
+ )
+ const confirmed = results.flat().filter(Boolean).filter(f => f.verdict?.isReal)
+ return { confirmed }
+ // Dimension 'bugs' findings verify while dimension 'perf' is still reviewing. No wasted wall-clock.
+
+${WORKFLOW_SKILL_POINTER}
+
+Agent types for agent(prompt, {agentType}):
+{{typeList}}`;
+
+/**
+ * The description for the `workflowToolExposure` setting.
+ *
+ * `skill` is the only mode that shrinks the spec, so anything else — including a
+ * stored value this build does not know, which `sanitize` in settings.ts has
+ * already dropped in favour of the default — falls through to the inline text.
+ * Read once at tool registration, so a change applies on the next pi session.
+ */
+export function workflowToolDescription(mode: WorkflowToolExposureMode | undefined): string {
+ return mode === "skill" ? compactWorkflowToolDescription : fullWorkflowToolDescription;
+}

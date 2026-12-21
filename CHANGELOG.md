@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-20
+
+Fork release: upstream 0.19.0 plus selected fixes from 0.20–0.27 that do not need the pi 1.x API, because the host is qi on the pi 0.85 lineage. See `COMPATIBILITY.md`.
+
+### Added
+
+- **Workflow scripts behave as Claude Code's do** — `pipeline()` stops an item when a stage returns `null`, `agent({ effort })` is case-insensitive (`med` means `medium`, empty means unset), `agent({ disallowedTools })` narrows the child's tools, the script body runs in strict mode, and `setTimeout`/`clearTimeout` are in the scope.
+- **`agentError(label)` and a `<failures>` block** — a failed `agent()` still resolves to `null`, but the reason is now readable from the script and listed in the completion notification.
+- **`workflowToolExposure`** — `skill` moves the script-writing reference into the bundled `workflow-authoring` skill and replaces ~20 KB of tool description with a 2.8 KB pointer.
+- **qi compatibility guard** — `test/qi-compat.test.ts` checks every `@earendil-works/pi-*` import against a checked-in snapshot of qi's extension API, and pins the peer floor, so a 1.x-only symbol cannot land silently.
+
+### Fixed
+
+- **Workflow children reload agent files at run start** — editing `.pi/agents/<name>.md` mid-session no longer leaves workflow runs on the definition loaded at session start (upstream #483).
+
 ## [0.19.0] - 2026-08-25
 
 > **⚠️ Breaking — this release requires pi 0.84.0 or newer** (`peerDependencies` moves from `>=0.81.0`). `SubagentWorkflow` needs two host APIs that do not exist below it, and both fail the typecheck rather than degrading quietly — see the `Changed` entry below for which, and why neither was worth reimplementing to hold the old floor. npm flags an older pi at install time.

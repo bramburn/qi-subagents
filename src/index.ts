@@ -34,7 +34,7 @@ import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
-import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
+import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode, type WorkflowToolExposureMode } from "./settings.js";
 import { getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type JoinMode, type NotificationDetails, type SubagentType, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
@@ -71,7 +71,7 @@ import { elapsedMs } from "./workflow/progress.js";
 import { runWorkflow } from "./workflow/runtime.js";
 import { resolveWorkflowScript } from "./workflow/saved.js";
 import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
-import { fullWorkflowToolDescription } from "./workflow/tool-description.js";
+import { workflowToolDescription } from "./workflow/tool-description.js";
 import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./worktree.js";
 import { escapeXml } from "./xml.js";
 
@@ -1220,6 +1220,16 @@ export default function (pi: ExtensionAPI) {
   function getToolDescriptionMode(): ToolDescriptionMode { return toolDescriptionMode; }
   function setToolDescriptionMode(mode: ToolDescriptionMode): void { toolDescriptionMode = mode; }
 
+  // ---- Workflow tool exposure ----
+  // `inline` (default) puts the whole workflow script reference in the tool
+  // description, where the model cannot skip it. `skill` swaps that block for a
+  // pointer at the bundled `workflow-authoring` skill: ~4k tokens lighter every
+  // session, but the model has to choose to read the file. Read once at tool
+  // registration — like `toolDescriptionMode`, flipping it applies on the next
+  // pi session.
+  let workflowToolExposure: WorkflowToolExposureMode = "inline";
+  function getWorkflowToolExposure(): WorkflowToolExposureMode { return workflowToolExposure; }
+
   // ---- Batch tracking for smart join mode ----
   // Collects background agent IDs spawned in the current turn for smart grouping.
   // Uses a debounced timer: each new agent resets the 100ms window so that all
@@ -1413,6 +1423,7 @@ export default function (pi: ExtensionAPI) {
       setStrictAgentFiles: (b) => { strictAgentFiles = b; },
       setDisableDefaultAgents: setDisableDefaultAgents,
       setToolDescriptionMode: setToolDescriptionMode,
+      setWorkflowToolExposure: (mode) => { workflowToolExposure = mode; },
       setFleetView: setFleetViewEnabled,
       setAgentMentions: setAgentMentionMode,
       setRememberAgents,
@@ -2343,6 +2354,10 @@ Terse command-style prompts produce shallow, generic work.
    */
   async function runWorkflowTask(ctx: ExtensionContext, task: WorkflowTask): Promise<void> {
     try {
+      // Pick up agent files edited mid-session, as the Agent tool and RPC
+      // spawns already do (#483). Once per run rather than per child, so a
+      // fan-out over a dozen agents costs one sweep of the agent dirs.
+      reloadCustomAgents();
       const result = await runWorkflow({
         script: task.script,
         args: task.args,
@@ -2408,7 +2423,9 @@ Terse command-style prompts produce shallow, generic work.
   const workflowTool = defineTool({
     name: SUBAGENT_TOOL_NAMES.WORKFLOW,
     label: "SubagentWorkflow",
-    description: renderToolDescriptionTemplate(fullWorkflowToolDescription),
+    // Read once here: a tool spec is fixed once pi has it, so a change to the
+    // setting applies on the next session, exactly as `workflowsEnabled` does.
+    description: renderToolDescriptionTemplate(workflowToolDescription(getWorkflowToolExposure())),
     promptSnippet: "Run a deterministic script that orchestrates many subagents",
     promptGuidelines: [
       "Use SubagentWorkflow when the number of agents depends on something discovered at runtime, when work flows through stages, or when findings should be independently verified. Use Agent for one delegated task or a handful you can name up front.",
@@ -3451,6 +3468,7 @@ Write the file using the write tool. Only write the file, nothing else.`;
       strictAgentFiles,
       disableDefaultAgents: isDefaultsDisabled(),
       toolDescriptionMode: getToolDescriptionMode(),
+      workflowToolExposure: getWorkflowToolExposure(),
       fleetView: isFleetViewEnabled(),
       agentMentions: getAgentMentionMode(),
       rememberAgents: getRememberAgents(),
@@ -3573,6 +3591,17 @@ Write the file using the write tool. Only write the file, nothing else.`;
             + "(off keeps the SubagentWorkflow tool out of the tool spec; applies on next pi session)",
           currentValue: isWorkflowsEnabled() ? "on" : "off",
           values: ["on", "off"],
+        },
+        {
+          id: "workflowToolExposure",
+          label: "Workflow tool exposure",
+          description:
+          "Where the SubagentWorkflow script reference reaches the model: inline (default — in the tool "
+          + "description, always read) or skill (~4k fewer tokens per session; the description points at "
+          + "the bundled skill file, which the model must choose to read before writing a script). "
+          + "Applies on next pi session",
+          currentValue: getWorkflowToolExposure(),
+          values: ["inline", "skill"],
         },
         {
           id: "scopeModels",
@@ -3803,6 +3832,9 @@ Write the file using the write tool. Only write the file, nothing else.`;
       } else if (id === "toolDescriptionMode") {
         setToolDescriptionMode(value as ToolDescriptionMode);
         notifyApplied(ctx, `Tool description set to ${value}. Takes effect on next pi session.`);
+      } else if (id === "workflowToolExposure") {
+        workflowToolExposure = value as WorkflowToolExposureMode;
+        notifyApplied(ctx, `Workflow tool exposure set to ${value}. Takes effect on next pi session.`);
       } else if (id === "reportUsage") {
         const enabled = value === "on";
         setReportUsage(enabled);

@@ -199,6 +199,8 @@ The finished script ships as [`examples/workflows/fan-out-audit.js`](../examples
 
 Occasionally you will want to write or heavily edit one. The rules are short.
 
+The model works from a longer reference than this page: the bundled `workflow-authoring` skill ([`skills/workflow-authoring/SKILL.md`](../skills/workflow-authoring/SKILL.md)), which is part of the `SubagentWorkflow` tool description by default. pi lists it among the available skills too, and `/skill:workflow-authoring` loads it by hand. Setting `workflowToolExposure` to `"skill"` ([settings](../README.md#persistent-settings)) saves about 4k tokens per session: the description keeps only the opt-in rule, the `meta` rules and one starting pattern, and points at the skill file by absolute path. That pointer works without the skill listing (`--no-skills`, or `pi -e` on a single file), but the model needs a `read` tool and has to choose to use it — a model that skips it writes the script without the reference.
+
 **`meta` must be a pure literal** — no variables, function calls, spreads, or template interpolation. It is read *before* the script runs, which is what lets the phases appear on screen from the first frame instead of materializing one at a time as agents happen to start. `name` and `description` are required; `phases` and `whenToUse` are optional.
 
 ```js
@@ -232,7 +234,7 @@ At least one of `script` / `scriptPath` / `name` is required; `scriptPath` wins 
 
 Spawns one subagent and resolves to its final text — or, with `schema`, to a validated object.
 
-**Returns `null` if the agent failed terminally *or* if you skipped it from the inspector**, indistinguishably. Filter with `.filter(Boolean)` when a `null` would break a later stage, and be careful with in-script retry loops: retrying on `null` will re-run something you deliberately skipped.
+**Returns `null` if the agent failed terminally *or* if you skipped it from the inspector.** [`agentError(label)`](#agenterrorlabel) says which, and why. Filter with `.filter(Boolean)` when a `null` would break a later stage, and be careful with in-script retry loops: retrying on `null` will re-run something you deliberately skipped.
 
 | Option | Type | Notes |
 |---|---|---|
@@ -249,6 +251,25 @@ Spawns one subagent and resolves to its final text — or, with `schema`, to a v
 Any other key is rejected **by name** at the call. Note that this checks option *keys*, not option *values* — an `agentType` that names no known agent falls back to `general-purpose` silently.
 
 Combination rules: `resume` cannot be combined with `agentType`, `model`, `effort`, `isolation`, `gate` or `schema` — a resumed child keeps the agent type, model and tree it was started with, and its session predates the `StructuredOutput` tool.
+
+### `agentError(label)`
+
+Returns why the most recent `agent()` call with that label failed, or `undefined` if it succeeded or none has settled yet. `agent()` itself still returns `null`, so existing scripts are unaffected.
+
+```js
+const result = await agent(`Review ${file}.`, { label: `review:${file}` })
+if (result === null) {
+ const reason = typeof agentError === 'function' ? agentError(`review:${file}`) : undefined
+ return { file, failed: reason ?? 'review failed' }
+}
+```
+
+- **What it holds:** the provider error, a thrown host error, the schema or gate failure, `"Skipped by user."` for a skip before the agent started, or the stop reason (`"Stopped."` by default) for a running agent that was stopped, capped at 500 characters.
+- **Labels:** the key is the label, as for `resume`; an unlabeled call uses its display label. Concurrent calls sharing a label overwrite each other, last to settle wins, so give each call its own. Nested `workflow()` children share the run's labels.
+- **Untrusted text:** it can contain whatever the provider or the gate printed. Treat it as data, and escape it where you render it.
+- **Portability:** Claude Code has no such global. The `typeof` check keeps one script running on both.
+
+Every failure also reaches the parent model without any script code: the completion notification lists each one in `<failures>` (`[label] failed: reason`, `pipeline[i] failed: …`, `parallel[i] failed: …`), as Claude Code's does. Skips are not listed.
 
 ### `pipeline()` and `parallel()`
 
@@ -312,7 +333,7 @@ A run's concurrency limit is its own, independent of the session's `maxConcurren
 
 ## Recipes
 
-The orchestration patterns themselves — adversarial verification, judge panels, loop-until-dry — live in exactly one place: the tool description the model reads on every turn. It already knows them. So these are not instructions for writing scripts by hand; they are **what to ask for**, and what the resulting script looks like so you can recognize it in the file.
+The orchestration patterns themselves — adversarial verification, judge panels, loop-until-dry — live in exactly one place: the `workflow-authoring` reference the model reads — the tool description by default, the skill file under `workflowToolExposure: "skill"`. It already knows them. So these are not instructions for writing scripts by hand; they are **what to ask for**, and what the resulting script looks like so you can recognize it in the file.
 
 ### Fan out over a list you don't have yet
 
@@ -377,7 +398,7 @@ A typo, or an option from a different tool. The supported set is `label`, `phase
 An `agentType` that names no known agent falls back to `general-purpose` **silently** — unlike the `Agent` tool, which tells you. Option *keys* are validated; option *values* are not. Check the spelling against `/agents`; matching is case-insensitive, and a disabled agent does not count.
 
 **`agent()` returned `null`.**
-The agent failed terminally, or you skipped it with `s` in the inspector. These are indistinguishable to the script. With `schema`, it also covers a child that never produced a payload matching the schema.
+The agent failed terminally, or you skipped it with `s` in the inspector. With `schema`, it also covers a child that never produced a payload matching the schema. [`agentError(label)`](#agenterrorlabel) returns which and why; the reason is also in the completion notification's `<failures>`.
 
 **A `schema` call came back as `null` even though the agent clearly answered.**
 `schema` is pressure, not a guarantee. The child gets a `StructuredOutput` tool, `constrainedSampling` set to `strict: "prefer"`, and a validation-and-retry round trip — three soft pressures, where Claude Code has one hard one (it can force the tool call; this cannot, because `toolChoice` is not plumbed through pi's `AgentSession`). Keep schemas small and flat, and `.filter(Boolean)` after every schema stage.
@@ -420,7 +441,15 @@ Different:
 - **`schema` is pressured, not forced** — see the troubleshooting entry above.
 - If both extensions are loaded, this one **stands down** rather than offering the model two orchestrators.
 
-Additions on this side: `gate`, `resume`, `effort`, journal-backed `resumeFromRunId`, and the un-awaited-`agent()` check. All are optional, which is what keeps a Claude Code script portable.
+Also matching Claude Code, as of the latest compatibility pass:
+
+- `pipeline()` stops an item when a stage returns `null`, not only when it throws.
+- `agent({ effort })` is read case-insensitively, `med` means `medium`, and an empty value means unset.
+- `agent({ disallowedTools })` narrows the child's tool set; the list is deduped and sorted, and it cannot be combined with `resume`.
+- `setTimeout` / `clearTimeout` are in the script scope, so a script that paces work still runs.
+- The script body is a strict-mode async function body: assigning to an undeclared name throws at that line instead of creating a global the journal cannot replay.
+
+Additions on this side: `gate`, `resume`, `effort`, journal-backed `resumeFromRunId`, `agentError(label)` and the un-awaited-`agent()` check. All are optional, which is what keeps a Claude Code script portable.
 
 ## Examples
 

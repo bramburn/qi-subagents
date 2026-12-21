@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import subagentsExtension from "../src/index.js";
+import { WORKFLOW_SKILL_PATH } from "../src/workflow/tool-description.js";
 import { setWorktreeIsolationEnabled } from "../src/worktree.js";
 
 const EXAMPLE_TEMPLATE = fileURLToPath(new URL("../examples/agent-tool-description.md", import.meta.url));
@@ -411,4 +412,20 @@ describe("toolDescriptionMode", () => {
       expect(desc).toContain("- narrow: narrow agent. (Tools: read, grep)");
     });
   });
+
+ describe("workflowToolExposure picks the SubagentWorkflow description", () => {
+  it("skill registers the compact text with a pointer at the skill file", () => {
+   const tools = setup({ workflowToolExposure: "skill" });
+   const desc: string = tools.get("SubagentWorkflow").description;
+   expect(desc).toContain(WORKFLOW_SKILL_PATH);
+   expect(desc).not.toContain("Script body hooks:");
+  });
+
+  it("the default keeps the whole reference inline", () => {
+   const tools = setup();
+   const desc: string = tools.get("SubagentWorkflow").description;
+   expect(desc).toContain("Script body hooks:");
+   expect(desc).not.toContain(WORKFLOW_SKILL_PATH);
+  });
+ });
 });

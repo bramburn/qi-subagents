@@ -231,6 +231,17 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({});
   });
 
+  it("round-trips workflowToolExposure; drops an unknown mode", () => {
+    saveSettings({ workflowToolExposure: "skill" }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ workflowToolExposure: "skill" });
+    saveSettings({ workflowToolExposure: "inline" }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ workflowToolExposure: "inline" });
+    // Dropped, not coerced: `deferred` is a mode this branch cannot honour, and
+    // the registration site's own default is what should apply instead.
+    writeProject({ workflowToolExposure: "deferred" } as any);
+    expect(loadSettings(projectDir)).toEqual({});
+  });
+
   it("sanitize drops non-boolean schedulingEnabled silently", async () => {
     writeProject({ schedulingEnabled: "yes" } as any);
     expect(loadSettings(projectDir)).toEqual({});

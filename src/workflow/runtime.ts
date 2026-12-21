@@ -67,6 +67,8 @@ export interface WorkflowSpawnRequest {
    */
   effort?: string;
   isolation?: "worktree";
+  /** Tools denied to this child, on top of its agent type's own deny list. */
+  disallowedTools?: string[];
   /**
    * Called by the host once the child's EFFECTIVE configuration is known —
    * which is when its session exists, not when the spawn resolves.
@@ -322,7 +324,17 @@ export interface WorkflowRunResult {
   agentCount: number;
   /** How many of those came back from the journal instead of being spawned. */
   replayedCount: number;
+  /**
+   * One line per failure, in settle order: `[label] failed: reason` for an
+   * agent, `parallel[i] failed: …` / `pipeline[i] failed: …` for a slot that
+   * dropped to null. Skips are not failures. Reported in the completion
+   * notification's `<failures>`, as Claude Code's is.
+   */
+  failures: string[];
 }
+
+/** Cap on a failure reason, the same in the journal and in `agentError()`. */
+const FAILURE_REASON_CAP = 500;
 
 /* ------------------------------------------------------------------------- *
  * JSON boundary — host side
@@ -444,11 +456,14 @@ interface AgentCallPayload {
   effort?: string;
   /** Raw JSON Schema from `agent({ schema })`, compiled before anything spawns. */
   schema?: unknown;
+  /** Deduped and sorted worker-side; absent when the script passed none or `[]`. */
+  disallowedTools?: string[];
 }
 
 type WorkerMessage =
   | { type: "call"; callId: number; method: string; payload: AgentCallPayload }
   | { type: "progress"; entries: WorkflowEntry[] }
+ | { type: "failure"; message: string }
   | { type: "complete"; resultJson?: string }
   | { type: "error"; message: string; stack?: string };
 
@@ -606,6 +621,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
    * realm, which §2.4 rules out, and reading stack traces, which is brittle.
    */
   const openLaunches = new Map<number, string>();
+  const failures: string[] = [];
   let agentCount = 0;
   let aborted = false;
   let settled = false;
@@ -735,16 +751,22 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
     };
 
     const respond = (callId: number, ok: boolean, value?: unknown, error?: string, fatal?: boolean) => {
+      // An agent call's label rides along so the worker can keep
+      // `agentError(label)` current: set by a null with a reason, cleared by
+      // anything else.
+      const agentLabel = openLaunches.get(callId);
       // Cleared before the settled check: a launch answered by a run that is
       // already finishing is not an unawaited launch either.
       openLaunches.delete(callId);
       if (settled) return;
       // `spent` rides on every response, so the worker's `budget.spent()` is a
       // mirror of this number rather than a second tally of its own.
-      worker.postMessage({ type: "response", callId, ok, value, error, fatal, spent: spentOutputTokens });
+      worker.postMessage({ type: "response", callId, ok, value, error, fatal, agentLabel, spent: spentOutputTokens });
     };
 
-    const finish = (result: Omit<WorkflowRunResult, "meta" | "progress" | "agentCount" | "replayedCount">) => {
+    const finish = (
+    result: Omit<WorkflowRunResult, "meta" | "progress" | "agentCount" | "replayedCount" | "failures">,
+  ) => {
       if (settled) return;
       settled = true;
       options.signal?.removeEventListener("abort", onAbort);
@@ -758,7 +780,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       semaphore.drain();
       // Resolve only once the thread is actually down, so a caller that awaits
       // runWorkflow() is guaranteed not to be leaking one.
-      const settle = () => resolve({ ...result, meta, progress, agentCount, replayedCount });
+      const settle = () => resolve({ ...result, meta, progress, agentCount, replayedCount, failures });
       void worker.terminate().then(settle, settle);
     };
 
@@ -912,7 +934,6 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
             resultPreview: preview(replayedText),
           },
         ]);
-        openLaunches.delete(callId);
         // Re-recorded so this run's journal is complete on its own terms: a
         // resume of a resume must not have to walk back through a chain of
         // earlier files to find the prefix.
@@ -926,11 +947,13 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
 
       /** A skip the user asked for, before the child ever started. */
       const settleSkipped = (extra: Partial<WorkflowAgentEntry>) => {
+        const error = "Skipped by user.";
         recordJournal?.({ index, key, ok: false, ...resumeMark });
-        emit([{ ...base, queuedAt, ...extra, state: "error", skipped: true, error: "Skipped by user." }]);
+        emit([{ ...base, queuedAt, ...extra, state: "error", skipped: true, error }]);
         // `null`, exactly as a terminal failure gives — a skipped agent is one
-        // the script's `.filter(Boolean)` was already written to survive.
-        respond(callId, true, null);
+        // the script's `.filter(Boolean)` was already written to survive. Not a
+        // `failures` line: the user chose it.
+        respond(callId, true, null, error);
       };
 
       // Registered for exactly as long as the call is unanswered, which is the
@@ -1025,6 +1048,7 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
                     agentType,
                     ...(model !== undefined ? { model } : {}),
                     ...(payload.effort !== undefined ? { effort: payload.effort } : {}),
+        ...(payload.disallowedTools !== undefined ? { disallowedTools: payload.disallowedTools } : {}),
                     ...(compiledSchema !== undefined ? { schema: compiledSchema } : {}),
                     ...(isolation !== undefined ? { isolation } : {}),
                     ...(payload.phaseIndex !== undefined ? { phaseIndex: payload.phaseIndex } : {}),
@@ -1103,10 +1127,11 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
             respond(callId, true, text);
             return;
           }
-          // Recorded as a failure rather than left out: a gap would be read as an
-          // unchanged prefix on the next resume, silently skipping the retry this
-          // whole mechanism exists to make cheap.
+          // The reason is capped: provider and gate text can be large, and the
+          // same string goes to disk, to the script and to the notification.
+          const error = (result.error ?? "Agent failed.").slice(0, FAILURE_REASON_CAP);
           recordJournal?.({ index, key, ok: false, ...resumeMark });
+          if (!result.skipped) failures.push(`[${label}] failed: ${error}`);
           // A dead agent is a null in the script, not a thrown error: Claude Code
           // scripts .filter(Boolean) rather than try/catch around every call.
           emit([
@@ -1117,11 +1142,11 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
               // already reports as skipped — the flag is taken from the result
               // rather than from the intent so an abort mid-skip still reads
               // as whatever actually happened to the child.
-              error: result.error ?? "Agent failed.",
+              error,
               ...(result.skipped ? { skipped: true } : {}),
             },
           ]);
-          respond(callId, true, null);
+          respond(callId, true, null, error);
           return;
         }
       } finally {
@@ -1172,6 +1197,9 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       switch (message.type) {
         case "progress":
           emit(message.entries);
+          break;
+        case "failure":
+          failures.push(message.message);
           break;
         case "call":
           if (message.method === "workflow") {
