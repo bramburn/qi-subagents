@@ -10,6 +10,7 @@
  */
 
 import { describe, expect, it, vi } from "vitest";
+import type { WorkflowAgentEntry } from "../src/workflow/progress.js";
 import type { WorkflowControl } from "../src/workflow/runtime.js";
 import {
   completeWorkflowTask,
@@ -17,6 +18,7 @@ import {
   failWorkflowTask,
   pauseWorkflowTask,
   resumeWorkflowTask,
+  updateWorkflowProgressBatch,
   type WorkflowTask,
 } from "../src/workflow/task.js";
 
@@ -128,5 +130,102 @@ describe("settling a run", () => {
 
     expect(task.control).toBeUndefined();
     expect(task.status).toBe("failed");
+  });
+});
+
+describe("updateWorkflowProgressBatch", () => {
+  const agent = (
+    index: number,
+    state: WorkflowAgentEntry["state"],
+    extra: Partial<WorkflowAgentEntry> = {},
+  ): WorkflowAgentEntry => ({
+    type: "workflow_agent",
+    index,
+    label: `a${index}`,
+    state,
+    ...extra,
+  });
+
+  const withPhases = () => createWorkflowTask({
+    id: "wf-1",
+    script: "",
+    meta: { name: "w", description: "d", phases: [{ title: "Scan" }, { title: "Review" }, { title: "Report" }] },
+  });
+
+  it("caches the active-phase label, partial phases as `Reviewing (2/3)`", () => {
+    const task = withPhases();
+    updateWorkflowProgressBatch(task, [
+      { type: "workflow_phase", index: 0, title: "Scan" },
+      agent(0, "done", { phaseIndex: 0 }),
+      { type: "workflow_phase", index: 1, title: "Review" },
+      agent(1, "start", { phaseIndex: 1 }),
+    ]);
+    expect(task.phaseLabel).toBe("Reviewing (2/3)");
+  });
+
+  it("joins two phases in flight with &", () => {
+    const task = withPhases();
+    updateWorkflowProgressBatch(task, [
+      { type: "workflow_phase", index: 0, title: "Scan" },
+      agent(0, "start", { phaseIndex: 0 }),
+      { type: "workflow_phase", index: 1, title: "Review" },
+      agent(1, "start", { phaseIndex: 1 }),
+    ]);
+    expect(task.phaseLabel).toBe("Scanning & Reviewing");
+  });
+
+  it("is empty when the run has no phases or every phase has settled", () => {
+    const unphased = createWorkflowTask({ id: "wf-1", script: "" });
+    updateWorkflowProgressBatch(unphased, [agent(0, "start")]);
+    expect(unphased.phaseLabel).toBe("");
+
+    const settled = withPhases();
+    updateWorkflowProgressBatch(settled, [
+      { type: "workflow_phase", index: 0, title: "Scan" },
+      agent(0, "done", { phaseIndex: 0 }),
+    ]);
+    expect(settled.phaseLabel).toBe("");
+  });
+
+  it("keeps the active-phase label current across batches", () => {
+    const task = createWorkflowTask({
+      id: "wf-1",
+      script: "",
+      meta: { name: "w", description: "d", phases: [{ title: "Scan" }, { title: "Fix" }] },
+    });
+    updateWorkflowProgressBatch(task, [
+      { type: "workflow_phase", index: 0, title: "Scan" },
+      agent(0, "start", { phaseIndex: 0 }),
+    ]);
+    expect(task.phaseLabel).toBe("Scanning (1/2)");
+    updateWorkflowProgressBatch(task, [agent(0, "done", { phaseIndex: 0 })]);
+    expect(task.phaseLabel).toBe("");
+  });
+
+  it("counts settled successes in doneCount and leaves the rest in flight", () => {
+    // The runtime schedules agents before their entries arrive, so `agentCount`
+    // can lead the log: `totalCount - doneCount` is then the in-flight count.
+    const task = createWorkflowTask({ id: "wf-1", script: "" });
+    task.agentCount = 5;
+    updateWorkflowProgressBatch(task, [
+      agent(0, "done"),
+      agent(1, "start", { queuedAt: 1_000 }),
+    ]);
+    expect(task.doneCount).toBe(1);
+    expect(task.agentCount - task.doneCount).toBe(4);
+  });
+
+  it("does not count failed, skipped or blocked agents as done", () => {
+    // Upstream's doneCount is `state === "done"`; skipped and blocked arrive as
+    // `state: "error"` with a flag, so the fleet bar treats them as not done.
+    const task = createWorkflowTask({ id: "wf-1", script: "" });
+    updateWorkflowProgressBatch(task, [
+      agent(0, "done"),
+      agent(1, "error"),
+      agent(2, "error", { skipped: true }),
+      agent(3, "error", { blocked: true }),
+    ]);
+    expect(task.doneCount).toBe(1);
+    expect(task.agentCount - task.doneCount).toBe(3);
   });
 });

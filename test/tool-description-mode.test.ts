@@ -426,6 +426,8 @@ describe("toolDescriptionMode", () => {
    const desc: string = tools.get("SubagentWorkflow").description;
    expect(desc).toContain("Script body hooks:");
    expect(desc).not.toContain(WORKFLOW_SKILL_PATH);
+   expect(desc).toContain("Do not load the");
+   expect(desc).toContain("workflow-authoring");
   });
  });
 });

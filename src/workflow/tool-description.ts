@@ -55,6 +55,9 @@ export const WORKFLOW_SKILL_PATH = fileURLToPath(
  new URL("../../skills/workflow-authoring/SKILL.md", import.meta.url),
 );
 
+/** Tells inline mode's model not to open the skill it already has in full. */
+const INLINE_SKILL_NOTICE = "Do not load the `workflow-authoring` skill: its full text follows.\n\n";
+
 /** The one line that stands in for the reference in `skill` mode. */
 const WORKFLOW_SKILL_POINTER =
  `Before writing a script, load the \`workflow-authoring\` skill (read \`${WORKFLOW_SKILL_PATH}\`) — `
@@ -285,5 +288,7 @@ Agent types for agent(prompt, {agentType}):
  * Read once at tool registration, so a change applies on the next pi session.
  */
 export function workflowToolDescription(mode: WorkflowToolExposureMode | undefined): string {
- return mode === "skill" ? compactWorkflowToolDescription : fullWorkflowToolDescription;
+ return mode === "skill"
+ ? compactWorkflowToolDescription
+ : INLINE_SKILL_NOTICE + fullWorkflowToolDescription;
 }

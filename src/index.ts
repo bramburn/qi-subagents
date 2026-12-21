@@ -12,7 +12,7 @@
 
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Key, matchesKey, type SettingItem, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { abortable } from "./abortable.js";
@@ -60,6 +60,7 @@ import { FleetList, type FleetUICtx, type FleetWorkflow } from "./ui/fleet-list.
 import { showSchedulesMenu } from "./ui/schedule-menu.js";
 import { selectItem } from "./ui/select-item.js";
 import { renderWorkflowCard, renderWorkflowEntryCard } from "./ui/workflow-card.js";
+import { WorkflowCardRedraws } from "./ui/workflow-card-redraw.js";
 import { openWorkflowFromFleet, showWorkflowsMenu, type WorkflowMenuDeps } from "./ui/workflow-menu.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, PendingUsagePool, toReportedUsage } from "./usage.js";
 import { decideWorkflowCollision, FOREIGN_WORKFLOW_TOOL_NAMES } from "./workflow/collisions.js";
@@ -2323,6 +2324,42 @@ Terse command-style prompts produce shallow, generic work.
   const workflowTasks = new Map<string, WorkflowTask>();
 
   /**
+   * pi's renderer mode, cached for `isLive()`. qi 0.85 exposes no settings
+   * getter to extensions, so this reads pi's settings.json the way
+   * `enabled-models.ts` does - project over global - once at activation.
+ * `CONFIG_DIR_NAME` is the host's own project dir (`.qi` on qi, `.pi` on
+ * pi), which is what makes one path work on both.
+   * `subagents:settings_changed` is the only settings signal the extension
+   * receives, so that is where the cache refreshes.
+   */
+  function readTuiMode(): "regular" | "fullscreen" {
+    for (const path of [join(process.cwd(), CONFIG_DIR_NAME, "settings.json"), join(getAgentDir(), "settings.json")]) {
+      if (!existsSync(path)) continue;
+      try {
+        const raw = JSON.parse(readFileSync(path, "utf-8"));
+        if (raw?.tuiMode === "fullscreen" || raw?.tuiMode === "regular") return raw.tuiMode;
+      } catch {
+        /* corrupt file - fall through to the next source */
+      }
+    }
+    return "regular";
+  }
+  let tuiMode = readTuiMode();
+
+  /**
+   * Redraws of live `SubagentWorkflow` cards. A card follows its run only in
+   * pi's fullscreen renderer; see workflow-card-redraw.ts for why.
+   */
+  const workflowCards = new WorkflowCardRedraws(() => tuiMode === "fullscreen");
+
+  pi.events.on("subagents:settings_changed", () => {
+    const next = readTuiMode();
+    if (next === tuiMode) return;
+    tuiMode = next;
+    workflowCards.redrawAll();
+  });
+
+  /**
    * Workflow runs as the fleet list wants them.
    *
    * Mapped here rather than handing `WorkflowTask` over the seam: the list is
@@ -2340,6 +2377,8 @@ Terse command-style prompts produce shallow, generic work.
       status: task.status,
       doneCount: task.doneCount,
       totalCount: task.agentCount,
+      // A settled run has no phase in progress; a paused one is still in its.
+      phase: task.status === "running" || task.status === "paused" ? task.phaseLabel : "",
       startedAt: task.startTime,
       ...(task.endTime !== undefined ? { completedAt: task.endTime } : {}),
       tokens: task.totalTokens,
@@ -2370,7 +2409,11 @@ Terse command-style prompts produce shallow, generic work.
           rootSessionId: ctx.sessionManager.getSessionId(),
           workflowId: task.id,
         }),
-        onProgress: entries => updateWorkflowProgressBatch(task, entries),
+        onProgress: entries => {
+      if (entries.length === 0) return;
+      updateWorkflowProgressBatch(task, entries);
+      workflowCards.request(task.id);
+    },
         // The dialog's pause / skip / retry keys run through this; it is dropped
         // again when the task settles.
         onControl: control => { task.control = control; },
@@ -2395,6 +2438,7 @@ Terse command-style prompts produce shallow, generic work.
   function notifyWorkflowFinished(task: WorkflowTask) {
     widget.update();
     fleet.update();
+    workflowCards.flush(task.id);
     const result = workflowResultText(task);
     scheduleNudge(task.id, () => {
       pi.sendMessage<NotificationDetails>({
@@ -2490,6 +2534,7 @@ Terse command-style prompts produce shallow, generic work.
       // No task means the run predates this session (a reloaded transcript) or
       // the call never started one — show what `execute` said instead.
       if (renderContext.isError || !task) return new Text(text, 0, 0);
+      workflowCards.track(task.id, renderContext.invalidate);
       return renderWorkflowCard(
         {
           progress: task.workflowProgress,
