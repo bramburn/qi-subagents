@@ -17,15 +17,12 @@ import type { AgentRecord } from "./types.js";
  *
  * `stopped` (a human aborted it) is deliberately distinct from `aborted` (the
  * turn limit was hit) — the parent should treat human intervention differently
- * from a budget cutoff. A `stopped` agent whose `stopReason` is `session_end`
- * was stopped by the session shutting down, not by a human.
+ * from a budget cutoff.
  */
-export function getStatusNote(status: string, stopReason?: AgentRecord["stopReason"]): string {
+export function getStatusNote(status: string): string {
   switch (status) {
     case "stopped":
-      return stopReason === "session_end"
-        ? " (stopped when the previous session ended, before completion — output is partial; the task was NOT finished)"
-        : " (STOPPED BY THE USER before completion — output is partial; the task was NOT finished)";
+      return " (STOPPED BY THE USER before completion — output is partial; the task was NOT finished)";
     case "aborted":
       return " (aborted — hit the turn limit before completion; output may be incomplete)";
     case "steered":
@@ -87,7 +84,7 @@ export function getForegroundOutcomeNote(status: string): string {
  * surfaces (or "" if the run produced nothing). `record.result` is bounded to
  * the run's own turns, so this is never a stale earlier answer (#144).
  */
-export function partialOutputSuffix(record: Pick<AgentRecord, "result">): string {
+export function partialOutputSuffix(record: AgentRecord): string {
   const partial = record.result?.trim();
   return partial ? `\n\nPartial output before the failure:\n${partial}` : "";
 }

@@ -15,26 +15,25 @@
  * the prose fails here, which is the point.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { loadSettings } from "../src/settings.js";
 import {
   WORKFLOW_AGENT_CAP,
   WORKFLOW_ITEM_CAP,
   workflowConcurrency,
 } from "../src/workflow/runtime.js";
-import { fullWorkflowToolDescription } from "../src/workflow/tool-description.js";
+import {
+ compactWorkflowToolDescription,
+ fullWorkflowToolDescription,
+ WORKFLOW_SKILL_PATH,
+ workflowToolDescription,
+} from "../src/workflow/tool-description.js";
 
-const SKILL_FILE = fileURLToPath(new URL("../skills/workflow-authoring/SKILL.md", import.meta.url));
-
-/**
- * What the model ends up reading: the tool description plus the authoring
- * skill it points at. The contract holds for the pair, wherever a sentence
- * lives.
- */
-const description = existsSync(SKILL_FILE)
-  ? `${fullWorkflowToolDescription}\n\n${readFileSync(SKILL_FILE, "utf8")}`
-  : fullWorkflowToolDescription;
+const description = fullWorkflowToolDescription;
 const workerSource = readFileSync(
   fileURLToPath(new URL("../src/workflow/worker-source.ts", import.meta.url)),
   "utf8",
@@ -146,55 +145,117 @@ describe("the limits it quotes", () => {
   });
 
   it("describes the concurrency formula the runtime actually applies", () => {
-    expect(description).toContain("max(1, min(16, available CPUs - 2))");
-    // The worked figure is derived, not typed: it has to agree with the formula.
-    expect(description).toContain(`(${workflowConcurrency(8)} on an 8-core machine)`);
+    expect(description).toContain("min(16, available CPUs - 2)");
     expect(workflowConcurrency(8)).toBe(6);
     expect(workflowConcurrency(64)).toBe(16);
-    expect(workflowConcurrency(1)).toBe(1);
-    // Claude Code's "~10" contradicts the formula on every common machine.
-    expect(description).not.toContain("~10 run");
-  });
-});
-
-describe("claims about pi's own surfaces", () => {
-  it("does not advertise a workflow list, or a phase model nothing displays", () => {
-    // Neither exists: `/agents → Workflows` lists runs, not saved workflows,
-    // and `meta.phases[].model` is accepted but rendered nowhere.
-    expect(description).not.toContain("workflow list");
-    expect(description).not.toContain("to a phase entry");
-  });
-
-  it("places log() lines where the card draws them — below the tree", () => {
-    expect(description).toContain("narrator line below the progress tree");
-    expect(readFileSync(fileURLToPath(new URL("../src/ui/workflow-card.ts", import.meta.url)), "utf8"))
-      .toContain("log() output, below the tree");
-  });
-
-  it("names the run id by the label the tool result prints", () => {
-    expect(description).toContain("The tool result's `Task ID` is the runId.");
-    expect(readFileSync(fileURLToPath(new URL("../src/index.ts", import.meta.url)), "utf8"))
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: the source text of the template is the subject under test
-      .toContain("`Task ID: ${runId}\\n`");
-  });
-
-  it("says pipeline() propagates a fatal error, as parallel() does", () => {
-    const line = description.split("\n").find(l => l.startsWith("- pipeline("));
-    expect(line).toContain("only a fatal run error");
   });
 });
 
 describe("rendering", () => {
-  // The tool description alone: it is the only part that is templated.
   it("keeps the placeholder the live agent roster is substituted into", () => {
-    expect(fullWorkflowToolDescription).toContain("{{typeList}}");
+    expect(description).toContain("{{typeList}}");
   });
 
   it("leaves no unescaped template interpolation from the source literal", () => {
     // A bare `${...}` in the .ts literal would interpolate at module load and
     // reach the model as a value (or throw), not as the example text.
-    expect(fullWorkflowToolDescription).not.toContain("[object Object]");
+    expect(description).not.toContain("[object Object]");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: the literal placeholder is the subject under test
-    expect(fullWorkflowToolDescription).toContain("${f.title}");
+    expect(description).toContain("${f.title}");
   });
+});
+
+/**
+ * `workflowToolExposure`: the same reference, either in the tool description
+ * (`inline`, the default) or behind a pointer at the bundled skill (`skill`,
+ * several thousand tokens lighter per session). The sizes are pinned as floors
+ * and ceilings, not exact strings: a reworded sentence is fine, silently
+ * re-inlining the reference — which would undo the whole point of the setting —
+ * is not.
+ */
+describe("workflowToolExposure picks where the reference lives", () => {
+	const skillDescription = compactWorkflowToolDescription;
+
+	it("defaults to the inline reference", () => {
+		expect(workflowToolDescription(undefined)).toBe(fullWorkflowToolDescription);
+		expect(workflowToolDescription("inline")).toBe(fullWorkflowToolDescription);
+	});
+
+	it("keeps the inline text large and the skill text small", () => {
+		expect(fullWorkflowToolDescription.length).toBeGreaterThan(10_000);
+		expect(skillDescription.length).toBeLessThan(4_000);
+	});
+
+	it("points at the shipped skill by absolute path", () => {
+		expect(skillDescription).toContain(WORKFLOW_SKILL_PATH);
+		expect(isAbsolute(WORKFLOW_SKILL_PATH)).toBe(true);
+	});
+
+	it("still carries the opt-in rule, the meta rules and the roster", () => {
+		// The one thing a model cannot get from a file it has not opened: whether
+		// it is allowed to call the tool at all.
+		expect(skillDescription).toContain("ONLY call this tool when the user has explicitly opted");
+		expect(skillDescription).toContain("PURE LITERAL");
+		expect(skillDescription).toContain("{{typeList}}");
+	});
+
+	it("leaves the pointer out of the inline text", () => {
+		expect(fullWorkflowToolDescription).not.toContain(WORKFLOW_SKILL_PATH);
+	});
+});
+
+describe("the skill file it points at", () => {
+	const body = readFileSync(WORKFLOW_SKILL_PATH, "utf8");
+
+	it("exists, is not empty, and carries pi's frontmatter", () => {
+		expect(existsSync(WORKFLOW_SKILL_PATH)).toBe(true);
+		expect(body.startsWith("---\n")).toBe(true);
+		const frontmatter = body.slice(4, body.indexOf("\n---\n", 4));
+		expect(frontmatter).toContain("name: workflow-authoring");
+		expect(frontmatter).toContain("description: ");
+		// A stub would satisfy "exists"; the reference has to be worth loading.
+		expect(body.length).toBeGreaterThan(5_000);
+	});
+
+	it("documents the globals this branch provides, and nothing it does not", () => {
+		// `agentError` was ported from upstream, so the reference names it and
+		// says how a portable script checks for it.
+		expect(body).toContain("agentError");
+		expect(body).toContain("typeof agentError");
+		// No Ajv here: schemas are validated by this branch's own walker.
+		expect(body).not.toContain("Ajv");
+		// And no deferred exposure: qi 0.85 has no tool_search to load the tool with.
+		expect(body).not.toContain("deferred");
+	});
+
+	it("documents the caps the runtime actually applies", () => {
+		expect(body).toContain(`capped at ${WORKFLOW_AGENT_CAP}`);
+		expect(body).toContain(`at most ${WORKFLOW_ITEM_CAP} items`);
+		expect(body).toContain("min(16, available CPUs - 2)");
+	});
+});
+
+describe("an unknown stored exposure clamps to inline", () => {
+	it("is dropped at load, so the default stays in force", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-wf-exposure-"));
+		const previous = process.env.PI_CODING_AGENT_DIR;
+		// The global file is read too, so it is redirected: otherwise a real
+		// ~/.pi/agent/subagents.json could decide this test's outcome.
+		process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-wf-exposure-global-"));
+		try {
+			mkdirSync(join(dir, ".pi"), { recursive: true });
+			// `deferred` is upstream's third mode; this branch cannot honour it.
+			writeFileSync(
+				join(dir, ".pi", "subagents.json"),
+				JSON.stringify({ workflowToolExposure: "deferred" }),
+			);
+			const loaded = loadSettings(dir);
+			expect(loaded.workflowToolExposure).toBeUndefined();
+			expect(workflowToolDescription(loaded.workflowToolExposure)).toBe(fullWorkflowToolDescription);
+		} finally {
+			process.env.PI_CODING_AGENT_DIR = previous;
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

@@ -5,13 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyAndEmitLoaded,
   applySettings,
-  changedSettings,
   loadSettings,
   persistToastFor,
   type SettingsAppliers,
   saveAndEmitChanged,
   saveSettings,
-  settingSources,
 } from "../src/settings.js";
 
 /**
@@ -19,9 +17,7 @@ import {
  * - `globalDir`: redirected via PI_CODING_AGENT_DIR so getAgentDir() returns it.
  *   Simulates `~/.pi/agent/` — the global scope.
  * - `projectDir`: passed explicitly as cwd to load/save.
- *   Simulates the user's project root. Its settings live at
- *   `<projectDir>/.pi/subagents.json`; saves only land there when that file
- *   already exists — see the "saveSettings write target" describe below.
+ *   Simulates the user's project root. Settings live at `<projectDir>/.pi/subagents.json`.
  */
 describe("settings persistence", () => {
   let globalDir: string;
@@ -106,8 +102,8 @@ describe("settings persistence", () => {
     saveSettings({ schedulingEnabled: true }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ schedulingEnabled: true });
 
-    // Unset — the caller's "use default" signal — must not become a stored false.
-    saveSettings({ schedulingEnabled: undefined }, projectDir);
+    // Absence — caller's "use default" signal — must not become a stored false.
+    saveSettings({}, projectDir);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -116,7 +112,7 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ fleetView: false });
     saveSettings({ fleetView: true }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ fleetView: true });
-    writeGlobal({ fleetView: "on" } as any);
+    writeProject({ fleetView: "on" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
   });
 
@@ -125,7 +121,7 @@ describe("settings persistence", () => {
       saveSettings({ agentMentions: mode }, projectDir);
       expect(loadSettings(projectDir)).toEqual({ agentMentions: mode });
     }
-    writeGlobal({ agentMentions: "on" } as any);
+    writeProject({ agentMentions: "on" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // unknown mode dropped
   });
 
@@ -144,28 +140,8 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ rememberAgents: false });
     saveSettings({ rememberAgents: true }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ rememberAgents: true });
-    writeGlobal({ rememberAgents: "on" } as any);
+    writeProject({ rememberAgents: "on" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
-  });
-
-  it("round-trips sessionLayout; keeps the two values, drops others", () => {
-    for (const v of ["per-parent", "flat"] as const) {
-      saveSettings({ sessionLayout: v }, projectDir);
-      expect(loadSettings(projectDir)).toEqual({ sessionLayout: v });
-    }
-    saveSettings({}, projectDir);
-    writeGlobal({ sessionLayout: "nested" } as any);
-    expect(loadSettings(projectDir)).toEqual({});
-  });
-
-  it("round-trips cacheRetention; keeps the four values, drops others", () => {
-    for (const v of ["inherit", "none", "short", "long"] as const) {
-      saveSettings({ cacheRetention: v }, projectDir);
-      expect(loadSettings(projectDir)).toEqual({ cacheRetention: v });
-    }
-    writeProject({});
-    writeGlobal({ cacheRetention: "1h" });
-    expect(loadSettings(projectDir)).toEqual({}); // invalid value dropped
   });
 
   it("round-trips widgetMode; keeps valid values, drops invalid", () => {
@@ -173,7 +149,7 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ widgetMode: "off" });
     saveSettings({ widgetMode: "background" }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ widgetMode: "background" });
-    writeGlobal({ widgetMode: "sideways" } as any);
+    writeProject({ widgetMode: "sideways" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // invalid value dropped
   });
 
@@ -182,7 +158,7 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ viewerMarkdown: "off" });
     saveSettings({ viewerMarkdown: "all" }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ viewerMarkdown: "all" });
-    writeGlobal({ viewerMarkdown: "markdown" } as any);
+    writeProject({ viewerMarkdown: "markdown" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // invalid value dropped
   });
 
@@ -191,7 +167,7 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ outputTranscript: false });
     saveSettings({ outputTranscript: true }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ outputTranscript: true });
-    writeGlobal({ outputTranscript: "no" } as any);
+    writeProject({ outputTranscript: "no" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
   });
 
@@ -205,7 +181,7 @@ describe("settings persistence", () => {
     saveSettings({ backgroundByDefault: true }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ backgroundByDefault: true });
 
-    saveSettings({ backgroundByDefault: undefined }, projectDir);
+    saveSettings({}, projectDir);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -216,59 +192,12 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({});
   });
 
-  it("round-trips packageAgents and packageWorkflows in all three forms", () => {
-    saveSettings({ packageAgents: false, packageWorkflows: false }, projectDir);
-    expect(loadSettings(projectDir)).toEqual({ packageAgents: false, packageWorkflows: false });
-
-    saveSettings({ packageAgents: true, packageWorkflows: true }, projectDir);
-    expect(loadSettings(projectDir)).toEqual({ packageAgents: true, packageWorkflows: true });
-
-    saveSettings({ packageAgents: ["my-subagents", "@acme/tools"] }, projectDir);
-    expect(loadSettings(projectDir)).toEqual({ packageAgents: ["my-subagents", "@acme/tools"], packageWorkflows: true });
-  });
-
-  it("trims allowlist entries and drops the ones that are not strings", () => {
-    writeProject({ packageAgents: ["  spaced  ", 7, "", null, "kept"] } as any);
-    expect(loadSettings(projectDir)).toEqual({ packageAgents: ["spaced", "kept"] });
-  });
-
-  it("keeps an allowlist that trims to empty rather than dropping the key", () => {
-    // Dropping it would restore the `true` default and load every package's
-    // agents — the opposite of what someone who wrote a list meant. `[]` matches
-    // nothing, like `false`.
-    writeProject({ packageAgents: ["   ", ""] } as any);
-    expect(loadSettings(projectDir)).toEqual({ packageAgents: [] });
-  });
-
-  it("reads a bare string as a one-entry allowlist, not as garbage to drop", () => {
-    // This setting defaults to `true`, so dropping a malformed value silently
-    // admits every package — the opposite of what someone narrowing the gate
-    // meant. `"my-pkg"` is the obvious typo for `["my-pkg"]`, so read it as one.
-    writeProject({ packageAgents: "my-pkg" } as any);
-    expect(loadSettings(projectDir)).toEqual({ packageAgents: ["my-pkg"] });
-    writeProject({ packageAgents: "   " } as any);
-    expect(loadSettings(projectDir)).toEqual({ packageAgents: [] });
-  });
-
-  it("drops a packageAgents value that is neither a boolean, a string, nor an array", () => {
-    writeProject({ packageWorkflows: { allow: [] } } as any);
-    expect(loadSettings(projectDir)).toEqual({});
-    writeProject({ packageAgents: 7 } as any);
-    expect(loadSettings(projectDir)).toEqual({});
-  });
-
-  it("lets a project gate override a global one", () => {
-    writeGlobal({ packageAgents: true });
-    writeProject({ packageAgents: ["only-this"] });
-    expect(loadSettings(projectDir)).toEqual({ packageAgents: ["only-this"] });
-  });
-
   it("round-trips worktreeIsolation; drops non-boolean", () => {
     saveSettings({ worktreeIsolation: false }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ worktreeIsolation: false });
     saveSettings({ worktreeIsolation: true }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ worktreeIsolation: true });
-    writeGlobal({ worktreeIsolation: "off" } as any);
+    writeProject({ worktreeIsolation: "off" } as any);
     expect(loadSettings(projectDir)).toEqual({}); // non-boolean dropped
   });
 
@@ -279,7 +208,7 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ reportUsage: false, showCost: false });
     // The sanitizer is an allowlist: a key it does not name is dropped, and the
     // setting silently never applies.
-    writeGlobal({ reportUsage: "on", showCost: 1 } as any);
+    writeProject({ reportUsage: "on", showCost: 1 } as any);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -288,7 +217,7 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ showModel: true });
     saveSettings({ showModel: false }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ showModel: false });
-    writeGlobal({ showModel: "on" } as any);
+    writeProject({ showModel: "on" } as any);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -297,8 +226,19 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ workflowsEnabled: true });
     saveSettings({ workflowsEnabled: false }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ workflowsEnabled: false });
-    writeGlobal({ workflowsEnabled: "on" } as any);
+    writeProject({ workflowsEnabled: "on" } as any);
     // Dropped, not coerced — a truthy string must not switch the feature on.
+    expect(loadSettings(projectDir)).toEqual({});
+  });
+
+  it("round-trips workflowToolExposure; drops an unknown mode", () => {
+    saveSettings({ workflowToolExposure: "skill" }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ workflowToolExposure: "skill" });
+    saveSettings({ workflowToolExposure: "inline" }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ workflowToolExposure: "inline" });
+    // Dropped, not coerced: `deferred` is a mode this branch cannot honour, and
+    // the registration site's own default is what should apply instead.
+    writeProject({ workflowToolExposure: "deferred" } as any);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -309,110 +249,20 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({});
   });
 
-  describe("saveSettings write target (#391)", () => {
-    it("writes the global file when the project has no settings file, and creates no .pi", () => {
-      expect(saveSettings({ maxConcurrent: 2 }, projectDir)).toBe("global");
+  it("saveSettings writes only to the project file; global is untouched", () => {
+    writeGlobal({ maxConcurrent: 16 });
+    saveSettings({ maxConcurrent: 2 }, projectDir);
 
-      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ maxConcurrent: 2 });
-      // No project file — and no `.pi` directory left in the project either.
-      expect(existsSync(join(projectDir, ".pi"))).toBe(false);
-      // The save still loads back for this project (global scope).
-      expect(loadSettings(projectDir)).toEqual({ maxConcurrent: 2 });
-    });
-
-    it("writes the project file when one already exists; global is untouched", () => {
-      writeGlobal({ maxConcurrent: 16 });
-      writeProject({ graceTurns: 5 });
-      expect(saveSettings({ maxConcurrent: 2 }, projectDir)).toBe("project");
-
-      // The new value is merged into the project file's existing keys
-      expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ graceTurns: 5, maxConcurrent: 2 });
-      // Global file unchanged
-      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ maxConcurrent: 16 });
-    });
+    // Project file contains the new value
+    expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ maxConcurrent: 2 });
+    // Global file unchanged
+    expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ maxConcurrent: 16 });
   });
 
-  describe("explicit scope (Tab on the Settings page)", () => {
-    it("project scope creates .pi/subagents.json with only the changed key", () => {
-      expect(saveSettings({ maxConcurrent: 2 }, projectDir, "project")).toBe("project");
-      expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ maxConcurrent: 2 });
-      expect(existsSync(globalFile())).toBe(false);
-    });
-
-    it("global scope writes the global file even when the project has one", () => {
-      writeProject({ graceTurns: 5 });
-      expect(saveSettings({ maxConcurrent: 2 }, projectDir, "global")).toBe("global");
-      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ maxConcurrent: 2 });
-      expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ graceTurns: 5 });
-    });
-
-    it("a global write warns only when the project file sets a changed key", () => {
-      writeProject({ maxConcurrent: 3 });
-      const shadowed = saveAndEmitChanged({ maxConcurrent: 6 }, {}, "Max set to 6", vi.fn(), projectDir, "global");
-      expect(shadowed.message).toBe("Max set to 6 (saved to global settings; project settings override it)");
-      const clear = saveAndEmitChanged({ graceTurns: 2 }, {}, "Grace set to 2", vi.fn(), projectDir, "global");
-      expect(clear.message).toBe("Grace set to 2 (saved to global settings)");
-    });
-  });
-
-  describe("settingSources (the file tags on the Settings page)", () => {
-    it("names the file each loaded key comes from, the project file winning a key both set", () => {
-      writeGlobal({ maxConcurrent: 16, graceTurns: 10 });
-      writeProject({ maxConcurrent: 4, defaultJoinMode: "group" });
-      expect(settingSources(projectDir)).toEqual({
-        maxConcurrent: "project",
-        defaultJoinMode: "project",
-        graceTurns: "global",
-      });
-    });
-
-    it("leaves out a key whose stored value loading would drop", () => {
-      writeGlobal({ graceTurns: 10 });
-      writeProject({ graceTurns: 0, maxConcurrent: "four" });
-      expect(settingSources(projectDir)).toEqual({ graceTurns: "global" });
-    });
-  });
-
-  describe("saveSettings merges only changed keys", () => {
-    const defaults = { maxConcurrent: 10, graceTurns: 5, widgetMode: "all" as const };
-
-    it("does not revert a key another session saved to the shared global file", () => {
-      // Two sessions start from the same in-memory defaults.
-      saveAndEmitChanged({ ...defaults, maxConcurrent: 4 }, defaults, "a", vi.fn(), projectDir);
-      // The second session still holds maxConcurrent 10 and changes only the widget.
-      saveAndEmitChanged({ ...defaults, widgetMode: "off" }, defaults, "b", vi.fn(), projectDir);
-
-      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ maxConcurrent: 4, widgetMode: "off" });
-    });
-
-    it("writes no untouched default into the file", () => {
-      saveAndEmitChanged({ ...defaults, graceTurns: 2 }, defaults, "c", vi.fn(), projectDir);
-      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ graceTurns: 2 });
-    });
-
-    it("removes a key whose value became unset, and keeps hand-written keys it does not know", () => {
-      writeGlobal({ fallbackSubagent: "Explore", someFutureKey: 1 });
-      expect(saveSettings({ fallbackSubagent: undefined }, projectDir)).toBe("global");
-      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ someFutureKey: 1 });
-    });
-
-    it("leaves a malformed or non-object target untouched and reports the save as failed", () => {
-      for (const content of ["not json {{", "[1]"]) {
-        writeFileSync(globalFile(), content);
-        expect(saveSettings({ maxConcurrent: 2 }, projectDir)).toBeUndefined();
-        expect(readFileSync(globalFile(), "utf-8")).toBe(content);
-      }
-    });
-
-    it("changedSettings returns only differing keys, with undefined for a key that became unset", () => {
-      expect(
-        changedSettings(
-          { maxConcurrent: 10, fallbackSubagent: "Explore", packageAgents: ["a"] },
-          { maxConcurrent: 4, packageAgents: ["a"] },
-        ),
-      ).toEqual({ maxConcurrent: 4, fallbackSubagent: undefined });
-      expect(Object.keys(changedSettings({ fallbackSubagent: "Explore" }, {}))).toEqual(["fallbackSubagent"]);
-    });
+  it("saveSettings creates <cwd>/.pi/ when missing", () => {
+    expect(existsSync(join(projectDir, ".pi"))).toBe(false);
+    saveSettings({ maxConcurrent: 4 }, projectDir);
+    expect(existsSync(projectFile())).toBe(true);
   });
 
   it("round-trips defaultMaxTurns: 0 (unlimited marker)", () => {
@@ -465,34 +315,6 @@ describe("settings persistence", () => {
       for (const bad of [-1, 1025, 1.5, "four", null]) {
         writeProject({ maxConcurrentForeground: bad });
         expect(loadSettings(projectDir).maxConcurrentForeground).toBeUndefined();
-      }
-    });
-
-    it("keeps maxConcurrentNested, including 0 (explicit unlimited)", () => {
-      writeProject({ maxConcurrentNested: 0 });
-      expect(loadSettings(projectDir)).toEqual({ maxConcurrentNested: 0 });
-      writeProject({ maxConcurrentNested: 5 });
-      expect(loadSettings(projectDir)).toEqual({ maxConcurrentNested: 5 });
-    });
-
-    it("drops out-of-range or non-integer maxConcurrentNested", () => {
-      for (const bad of [-1, 1025, 1.5, "four", null]) {
-        writeProject({ maxConcurrentNested: bad });
-        expect(loadSettings(projectDir).maxConcurrentNested).toBeUndefined();
-      }
-    });
-
-    it("keeps headlessWaitMinutes, including 0 (explicit no limit) and the 24 h ceiling", () => {
-      for (const ok of [0, 10, 1440]) {
-        writeProject({ headlessWaitMinutes: ok });
-        expect(loadSettings(projectDir)).toEqual({ headlessWaitMinutes: ok });
-      }
-    });
-
-    it("drops out-of-range or non-integer headlessWaitMinutes", () => {
-      for (const bad of [-1, 1441, 1.5, "ten", null]) {
-        writeProject({ headlessWaitMinutes: bad });
-        expect(loadSettings(projectDir).headlessWaitMinutes).toBeUndefined();
       }
     });
 
@@ -605,15 +427,6 @@ describe("settings persistence", () => {
       expect(loadSettings(projectDir)).toEqual({ disableDefaultAgents: false });
     });
 
-    it("accepts agentToolExposure on/off and drops anything else", () => {
-      writeProject({ agentToolExposure: "off" });
-      expect(loadSettings(projectDir)).toEqual({ agentToolExposure: "off" });
-      writeProject({ agentToolExposure: true });
-      expect(loadSettings(projectDir).agentToolExposure).toBeUndefined();
-      writeProject({ agentToolExposure: "inline" });
-      expect(loadSettings(projectDir).agentToolExposure).toBeUndefined();
-    });
-
     it("drops non-boolean disableDefaultAgents", () => {
       writeProject({ disableDefaultAgents: "yes" });
       expect(loadSettings(projectDir).disableDefaultAgents).toBeUndefined();
@@ -627,17 +440,6 @@ describe("settings persistence", () => {
       for (const mode of ["full", "compact", "custom"] as const) {
         writeProject({ toolDescriptionMode: mode });
         expect(loadSettings(projectDir)).toEqual({ toolDescriptionMode: mode });
-      }
-    });
-
-    it("accepts every workflowToolExposure value, and drops anything else", () => {
-      for (const mode of ["skill", "inline", "deferred"] as const) {
-        writeProject({ workflowToolExposure: mode });
-        expect(loadSettings(projectDir)).toEqual({ workflowToolExposure: mode });
-      }
-      for (const bad of ["full", true, null]) {
-        writeProject({ workflowToolExposure: bad });
-        expect(loadSettings(projectDir).workflowToolExposure).toBeUndefined();
       }
     });
 
@@ -695,23 +497,20 @@ describe("settings persistence", () => {
   });
 
   describe("save result + corrupt-file warning", () => {
-    it("saveSettings returns the written scope on success", () => {
-      expect(saveSettings({ maxConcurrent: 2 }, projectDir)).toBe("global");
-      // No project file in this cwd, so the write landed in the global file.
-      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual({ maxConcurrent: 2 });
+    it("saveSettings returns true on success", () => {
+      expect(saveSettings({ maxConcurrent: 2 }, projectDir)).toBe(true);
+      expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ maxConcurrent: 2 });
     });
 
-    it("saveSettings returns undefined when the target dir cannot be created", () => {
-      // No project file, so the write targets the global file. Point the
-      // agent dir under a regular file — mkdirSync + writeFileSync both
-      // fail with ENOTDIR / EEXIST.
-      const filePosingAsParent = join(tmpdir(), `pi-settings-notdir-${Date.now()}`);
-      writeFileSync(filePosingAsParent, "");
-      process.env.PI_CODING_AGENT_DIR = join(filePosingAsParent, "agent");
+    it("saveSettings returns false when the target dir cannot be created", () => {
+      // Place a regular file where the parent of the settings file would go —
+      // mkdirSync + writeFileSync both fail with ENOTDIR / EEXIST.
+      const filePosingAsCwd = join(tmpdir(), `pi-settings-notdir-${Date.now()}`);
+      writeFileSync(filePosingAsCwd, "");
       try {
-        expect(saveSettings({ maxConcurrent: 1 }, projectDir)).toBeUndefined();
+        expect(saveSettings({ maxConcurrent: 1 }, filePosingAsCwd)).toBe(false);
       } finally {
-        rmSync(filePosingAsParent, { force: true });
+        rmSync(filePosingAsCwd, { force: true });
       }
     });
 
@@ -746,7 +545,6 @@ describe("settings persistence", () => {
       appliers = {
         setMaxConcurrent: vi.fn(),
         setMaxConcurrentForeground: vi.fn(),
-        setMaxConcurrentNested: vi.fn(),
         setDefaultMaxTurns: vi.fn(),
         setGraceTurns: vi.fn(),
         setDefaultJoinMode: vi.fn(),
@@ -759,8 +557,6 @@ describe("settings persistence", () => {
         setFleetView: vi.fn(),
         setAgentMentions: vi.fn(),
       setRememberAgents: vi.fn(),
-      setSessionLayout: vi.fn(),
-      setCacheRetention: vi.fn(),
         setWidgetMode: vi.fn(),
         setViewerMarkdown: vi.fn(),
         setOutputTranscript: vi.fn(),
@@ -770,8 +566,6 @@ describe("settings persistence", () => {
         setReportUsage: vi.fn(),
         setShowCost: vi.fn(),
         setShowModel: vi.fn(),
-        setPackageAgents: vi.fn(),
-        setPackageWorkflows: vi.fn(),
       };
     });
 
@@ -786,34 +580,6 @@ describe("settings persistence", () => {
       vi.mocked(appliers.setMaxConcurrentForeground).mockClear();
       applySettings({}, appliers);
       expect(appliers.setMaxConcurrentForeground).not.toHaveBeenCalled();
-    });
-
-    it("applies maxConcurrentNested, including an explicit 0", () => {
-      applySettings({ maxConcurrentNested: 5 }, appliers);
-      expect(appliers.setMaxConcurrentNested).toHaveBeenCalledWith(5);
-
-      applySettings({ maxConcurrentNested: 0 }, appliers);
-      expect(appliers.setMaxConcurrentNested).toHaveBeenCalledWith(0);
-
-      vi.mocked(appliers.setMaxConcurrentNested).mockClear();
-      applySettings({}, appliers);
-      expect(appliers.setMaxConcurrentNested).not.toHaveBeenCalled();
-    });
-
-    it("applies packageAgents and packageWorkflows, including false and an empty list", () => {
-      applySettings({ packageAgents: ["a"], packageWorkflows: false }, appliers);
-      expect(appliers.setPackageAgents).toHaveBeenCalledWith(["a"]);
-      expect(appliers.setPackageWorkflows).toHaveBeenCalledWith(false);
-
-      // `false` and `[]` are real values, so a truthiness check would skip them.
-      applySettings({ packageAgents: false }, appliers);
-      expect(appliers.setPackageAgents).toHaveBeenCalledWith(false);
-      applySettings({ packageAgents: [] }, appliers);
-      expect(appliers.setPackageAgents).toHaveBeenCalledWith([]);
-
-      vi.mocked(appliers.setPackageAgents).mockClear();
-      applySettings({}, appliers);
-      expect(appliers.setPackageAgents).not.toHaveBeenCalled();
     });
 
     it("applies reportUsage and showCost", () => {
@@ -937,20 +703,6 @@ describe("settings persistence", () => {
       expect(appliers.setRememberAgents).toHaveBeenCalledTimes(1); // absence is "use default"
     });
 
-    it("applies sessionLayout; skips it when absent", () => {
-      applySettings({ sessionLayout: "flat" }, appliers);
-      expect(appliers.setSessionLayout).toHaveBeenCalledWith("flat");
-      applySettings({}, appliers);
-      expect(appliers.setSessionLayout).toHaveBeenCalledTimes(1); // absence is "use default"
-    });
-
-    it("applies cacheRetention; skips it when absent", () => {
-      applySettings({ cacheRetention: "short" }, appliers);
-      expect(appliers.setCacheRetention).toHaveBeenCalledWith("short");
-      applySettings({}, appliers);
-      expect(appliers.setCacheRetention).toHaveBeenCalledTimes(1); // absence is "use default"
-    });
-
     it("applies scopeModels: false", () => {
       applySettings({ scopeModels: false }, appliers);
       expect(appliers.setScopeModels).toHaveBeenCalledWith(false);
@@ -1022,19 +774,15 @@ describe("settings persistence", () => {
   });
 
   describe("persistToastFor", () => {
-    it("returns info-level toast naming the written scope on success", () => {
-      expect(persistToastFor("Max concurrency set to 7", "global")).toEqual({
-        message: "Max concurrency set to 7 (saved to global settings)",
-        level: "info",
-      });
-      expect(persistToastFor("Max concurrency set to 7", "project")).toEqual({
-        message: "Max concurrency set to 7 (saved to project settings)",
+    it("returns info-level toast with the plain message on success", () => {
+      expect(persistToastFor("Max concurrency set to 7", true)).toEqual({
+        message: "Max concurrency set to 7",
         level: "info",
       });
     });
 
     it("returns warning-level toast with session-only suffix on failure", () => {
-      expect(persistToastFor("Max concurrency set to 7", undefined)).toEqual({
+      expect(persistToastFor("Max concurrency set to 7", false)).toEqual({
         message: "Max concurrency set to 7 (session only; failed to persist)",
         level: "warning",
       });
@@ -1048,7 +796,6 @@ describe("settings persistence", () => {
       appliers = {
         setMaxConcurrent: vi.fn(),
         setMaxConcurrentForeground: vi.fn(),
-        setMaxConcurrentNested: vi.fn(),
         setDefaultMaxTurns: vi.fn(),
         setGraceTurns: vi.fn(),
         setDefaultJoinMode: vi.fn(),
@@ -1061,8 +808,6 @@ describe("settings persistence", () => {
         setFleetView: vi.fn(),
         setAgentMentions: vi.fn(),
       setRememberAgents: vi.fn(),
-      setSessionLayout: vi.fn(),
-      setCacheRetention: vi.fn(),
         setWidgetMode: vi.fn(),
         setViewerMarkdown: vi.fn(),
         setOutputTranscript: vi.fn(),
@@ -1072,8 +817,6 @@ describe("settings persistence", () => {
         setReportUsage: vi.fn(),
         setShowCost: vi.fn(),
         setShowModel: vi.fn(),
-        setPackageAgents: vi.fn(),
-        setPackageWorkflows: vi.fn(),
       };
     });
 
@@ -1116,41 +859,28 @@ describe("settings persistence", () => {
       const emit = vi.fn();
       const snapshot = { maxConcurrent: 5, graceTurns: 2 };
 
-      const toast = saveAndEmitChanged(snapshot, {}, "Max concurrency set to 5", emit, projectDir);
+      const toast = saveAndEmitChanged(snapshot, "Max concurrency set to 5", emit, projectDir);
 
       expect(emit).toHaveBeenCalledTimes(1);
       expect(emit).toHaveBeenCalledWith("subagents:settings_changed", {
         settings: snapshot,
         persisted: true,
       });
-      expect(toast).toEqual({ message: "Max concurrency set to 5 (saved to global settings)", level: "info", persisted: true });
-      // File actually written — the global one, since this project has no
-      // settings file of its own (#391)
-      expect(JSON.parse(readFileSync(globalFile(), "utf-8"))).toEqual(snapshot);
-      expect(existsSync(projectFile())).toBe(false);
-    });
-
-    it("names the project scope in the toast when the project file takes the write", () => {
-      writeProject({});
-      const toast = saveAndEmitChanged({ maxConcurrent: 5 }, {}, "Max concurrency set to 5", vi.fn(), projectDir);
-      expect(toast).toEqual({ message: "Max concurrency set to 5 (saved to project settings)", level: "info", persisted: true });
-      expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual({ maxConcurrent: 5 });
+      expect(toast).toEqual({ message: "Max concurrency set to 5", level: "info" });
+      // File actually written
+      expect(JSON.parse(readFileSync(projectFile(), "utf-8"))).toEqual(snapshot);
     });
 
     it("emits with persisted=false and returns warning toast on save failure", () => {
-      // Break the global write target: with no project file, the save goes
-      // to the global file, whose dir cannot be created under a regular file.
-      const filePosingAsParent = join(tmpdir(), `pi-settings-notdir-${Date.now()}`);
-      writeFileSync(filePosingAsParent, "");
-      process.env.PI_CODING_AGENT_DIR = join(filePosingAsParent, "agent");
+      const filePosingAsCwd = join(tmpdir(), `pi-settings-notdir-${Date.now()}`);
+      writeFileSync(filePosingAsCwd, "");
       const emit = vi.fn();
       try {
         const toast = saveAndEmitChanged(
           { maxConcurrent: 5 },
-          {},
           "Max concurrency set to 5",
           emit,
-          projectDir,
+          filePosingAsCwd,
         );
         expect(emit).toHaveBeenCalledWith("subagents:settings_changed", {
           settings: { maxConcurrent: 5 },
@@ -1159,10 +889,9 @@ describe("settings persistence", () => {
         expect(toast).toEqual({
           message: "Max concurrency set to 5 (session only; failed to persist)",
           level: "warning",
-          persisted: false,
         });
       } finally {
-        rmSync(filePosingAsParent, { force: true });
+        rmSync(filePosingAsCwd, { force: true });
       }
     });
   });

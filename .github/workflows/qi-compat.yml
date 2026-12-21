@@ -1,0 +1,72 @@
+name: qi-compat
+
+on:
+  push:
+    branches: [qi-0.19.0]
+  pull_request:
+    branches: [qi-0.19.0]
+
+jobs:
+  # Branch gate. `qi-0.19.0` is pinned to pi-subagents 0.19.0 because our host (qi) is a
+  # hard fork of pi built on the 0.85 API, and qi's extension loader aliases
+  # `@earendil-works/pi-*` to its own bundles regardless of what a package declares — so a
+  # 1.x-only import still RESOLVES, and fails at the call site instead of at build time.
+  # That makes test/qi-compat.test.ts, not the typecheck, the proof that a backport stayed
+  # inside 0.85: it checks src/ against the checked-in snapshot of qi's extension-facing API
+  # (qi-compat/pi-api.json).
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run test:compat
+
+  # The 0.84.2 devDependencies pin the COMPILE baseline this branch is built against, so
+  # this suite is the one that has to stay green for the pinned tree itself. `guard` above
+  # proves the imports are legal on qi; this proves the code built on them works.
+  suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run test
+
+  # 0.84.0 is both upstream's floor and ours: the earliest Pi the peerDependencies claim,
+  # and a range that has moved twice before (0.80.0 -> 0.81.0 for `toolResult.usage` in
+  # `getSessionStats()`, 0.81.0 -> 0.84.0 for `constrainedSampling` on `ToolDefinition` and
+  # pi-tui's `stripTerminalSequences`). It is NOT continue-on-error — a green run here is the
+  # only evidence behind the range.
+  #
+  # It is a floor check, not the support target. Our real target is the 0.85 lineage qi is
+  # forked from (baseline 0.85.0-b1, shipped as 0.87.4), which is what `npm run test:compat`
+  # encodes; 0.20.0 upstream raised this floor to >=1.1.0 and that change must not land
+  # here, so the peer floor is asserted by test/qi-compat.test.ts as well.
+  compat-floor-pi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Install floor Pi
+        run: npm install --no-save @earendil-works/pi-coding-agent@0.84.0 @earendil-works/pi-ai@0.84.0 @earendil-works/pi-tui@0.84.0
+      - name: Typecheck against floor Pi
+        run: npm run typecheck
+      - name: Test suite against floor Pi
+        run: npx vitest run --reporter=dot
+
+  # Deliberately no `latest`-Pi job: pi newer than 0.85 is out of scope on this branch. It
+  # would fail for the wrong reason (1.x mechanisms qi does not have) and train us to ignore
+  # the colour.

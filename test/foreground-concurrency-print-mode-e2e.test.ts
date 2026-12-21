@@ -16,7 +16,7 @@
  * proves the detector can see parallelism at all, so `maxInFlight === 1` is a
  * result rather than a broken probe.
  */
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Context } from "@earendil-works/pi-ai";
@@ -24,9 +24,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   agentCall,
   agentToolResults,
-  isSubagentContext,
   type PrintModeRun,
-  removeSessionDir,
   runPrintMode,
 } from "./helpers/print-mode-runner.js";
 
@@ -45,7 +43,7 @@ describe.skipIf(LIVE)("maxConcurrentForeground e2e (real pi agent loop)", () => 
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    for (const d of tmpDirs.splice(0)) await removeSessionDir(d);
+    for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 
   function projectDir(settings: Record<string, unknown>): string {
@@ -74,7 +72,7 @@ describe.skipIf(LIVE)("maxConcurrentForeground e2e (real pi agent loop)", () => 
       cwd: projectDir(settings),
       live: false, // scripted on purpose: a real model may not emit both calls
       respond: async (context: Context) => {
-        const isParent = !isSubagentContext(context);
+        const isParent = (context.tools ?? []).some(t => t.name === "Agent");
         if (isParent) {
           const alreadySpawned = context.messages.some(
             m => m.role === "toolResult" && (m as { toolName?: string }).toolName === "Agent",

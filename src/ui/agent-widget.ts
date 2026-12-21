@@ -11,7 +11,6 @@ import { type AgentManager, isTopLevelAgent } from "../agent-manager.js";
 import { getConfig } from "../agent-types.js";
 import type { AgentInvocation, SubagentType, WidgetMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, type SessionLike } from "../usage.js";
-import { formatElapsed } from "../workflow/progress.js";
 
 // ---- Constants ----
 
@@ -76,8 +75,6 @@ export interface AgentDetails {
   activity?: string;
   /** Current spinner frame index (for animated running indicator). */
   spinnerFrame?: number;
-  /** Show the ctrl+b hint on this running foreground call's row — one row per batch. */
-  backgroundHint?: boolean;
   /** Short label for the model the run used, e.g. "haiku 4.5". */
   modelName?: string;
   /** Notable config tags (e.g. ["thinking: high", "isolated"]). */
@@ -167,21 +164,12 @@ export function formatTurns(turnCount: number, maxTurns?: number | null): string
   return maxTurns != null ? `↻${turnCount}≤${maxTurns}` : `↻${turnCount}`;
 }
 
-/** `763.0s`: a duration in text the model reads. Screens use `formatElapsed`. */
+/** Format milliseconds as human-readable duration. */
 export function formatMs(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-/** Coarse age of a past timestamp: `<1m`, `42m`, `5h`, `3d` (floored). */
-export function formatAge(timestamp: number, now = Date.now()): string {
-  const minutes = Math.floor((now - timestamp) / 60_000);
-  if (minutes < 1) return "<1m";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
-}
-
-/** `763.0s`, or `763.0s (running)`: a run's duration in text the model reads. */
+/** Format duration from start/completed timestamps. */
 export function formatDuration(startedAt: number, completedAt?: number): string {
   if (completedAt) return formatMs(completedAt - startedAt);
   return `${formatMs(Date.now() - startedAt)} (running)`;
@@ -207,7 +195,7 @@ export function getPromptModeLabel(type: SubagentType): string | undefined {
  */
 export function buildInvocationTags(
   invocation: AgentInvocation | undefined,
-): { modelName?: string; modelId?: string; thinking?: string; tags: string[] } {
+): { modelName?: string; modelId?: string; tags: string[] } {
   const tags: string[] = [];
   if (!invocation) return { tags };
   const asked = (value: string | undefined, requested: string | undefined): string | undefined =>
@@ -222,7 +210,6 @@ export function buildInvocationTags(
   return {
     modelName: asked(invocation.modelName, invocation.requestedModel),
     modelId: asked(invocation.modelId, invocation.requestedModel),
-    thinking,
     tags,
   };
 }
@@ -385,7 +372,7 @@ export class AgentWidget {
   /** Render a finished agent line. */
   private renderFinishedLine(a: { id: string; type: SubagentType; status: string; description: string; toolUses: number; startedAt: number; completedAt?: number; error?: string; lifetimeUsage?: LifetimeUsage }, theme: Theme): string {
     const modeLabel = getPromptModeLabel(a.type);
-    const duration = formatElapsed((a.completedAt ?? Date.now()) - a.startedAt);
+    const duration = formatMs((a.completedAt ?? Date.now()) - a.startedAt);
 
     let icon: string;
     let statusText: string;
@@ -460,7 +447,7 @@ export class AgentWidget {
     for (const a of running) {
       const modeLabel = getPromptModeLabel(a.type);
       const modeTag = modeLabel ? ` ${theme.fg("dim", `(${modeLabel})`)}` : "";
-      const elapsed = formatElapsed(Date.now() - a.startedAt);
+      const elapsed = formatMs(Date.now() - a.startedAt);
 
       const bg = this.agentActivity.get(a.id);
       const toolUses = bg?.toolUses ?? a.toolUses;
@@ -476,12 +463,12 @@ export class AgentWidget {
       const parts: string[] = [];
       if (this.showModel()) {
         // Leading, and paired: a thinking level means nothing without the model
-        // it applies to. Both come from buildInvocationTags so the "(asked X)"
-        // annotation survives. The level is bare, not "thinking: high", as on
-        // the fleet row; the tag list keeps the label for the viewer and tool result.
-        const { modelName, thinking } = buildInvocationTags(a.invocation);
+        // it applies to. The tag is taken from buildInvocationTags rather than
+        // rebuilt so the "(asked X)" annotation survives.
+        const { modelName, tags } = buildInvocationTags(a.invocation);
         if (modelName) parts.push(modelName);
-        if (thinking) parts.push(thinking);
+        const thinkingTag = tags.find(tag => tag.startsWith("thinking: "));
+        if (thinkingTag) parts.push(thinkingTag);
       }
       if (bg) parts.push(formatTurns(bg.turnCount, bg.maxTurns));
       if (toolUses > 0) parts.push(`${toolUses} tool use${toolUses === 1 ? "" : "s"}`);

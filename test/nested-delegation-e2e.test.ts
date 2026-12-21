@@ -19,7 +19,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Context, fauxToolCall, getCurrentTools } from "@earendil-works/pi-ai";
+import { type Context, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerAgents } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
@@ -28,7 +28,6 @@ import {
   agentCall,
   type FauxReply,
   type PrintModeRun,
-  removeSessionDir,
   runPrintMode,
 } from "./helpers/print-mode-runner.js";
 
@@ -89,7 +88,7 @@ describe("nested delegation e2e (real pi-mono, faux model)", () => {
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    for (const d of tmpDirs.splice(0)) await removeSessionDir(d);
+    for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 
   it("a child with allowed_subagents spawns its own child, and the output travels back up", async () => {
@@ -102,7 +101,7 @@ describe("nested delegation e2e (real pi-mono, faux model)", () => {
 
     const respond = (context: Context): FauxReply => {
       const text = firstUserText(context);
-      const names = getCurrentTools(context.messages).map((t) => t.name);
+      const names = (context.tools ?? []).map((t) => t.name);
 
       // Leaf: no nested tools (it never opted in) — just answer.
       if (text.includes("Do the leaf work")) {

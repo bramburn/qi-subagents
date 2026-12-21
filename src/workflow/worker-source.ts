@@ -31,47 +31,40 @@
  * `EvalError`, so a captured host `Function` cannot compile anything. Treat this
  * as a determinism boundary, not a security boundary against a hostile script.
  *
- * ## Why determinism is a shim and not a stub
+ * ## Why determinism is a prelude and not a stub
  *
  * Because `Date` and `Math` come *from the realm*, they cannot be neutered by
- * injection — there is nothing to inject over. So before the script runs, a
- * shim runs inside the realm: it replaces
- * `globalThis.Date` with a constructor whose zero-argument and call forms
- * throw, points `Date.prototype.constructor` at it, makes `Date.now` and
- * `Math.random` throw, and freezes the real constructor. A global rather than
- * a lexical shadow, because a lexical `const Date` left `new globalThis.Date()`
- * reading the real clock.
+ * injection — there is nothing to inject over. So the compiled source is
+ * prefixed with a prelude that runs inside the realm and reassigns `Date.now`
+ * and `Math.random` in place, then lexically shadows `Date` with a subclass
+ * whose zero-argument constructor throws. Lexical shadowing rather than a global
+ * assignment because a `const` in the IIFE scope cannot be reached around.
  *
  * Determinism is enforced because a workflow's journal is replayed by prefix on
  * resume: a script that reads the clock produces a different prefix on the
  * second run and the replay silently diverges.
  */
 
-const NOW_ERROR =
-  "Date.now() / new Date() are unavailable in workflow scripts (breaks resume). Stamp results after the workflow returns, or pass timestamps via args.";
-const RANDOM_ERROR =
-  "Math.random() is unavailable in workflow scripts (breaks resume). For N independent samples, include the index in the agent label or prompt.";
-
-/** Runs once per vm context, before any script is compiled into it. Messages match what Claude Code scripts see, for compatibility. */
-const DETERMINISM_SHIM = `(() => {
-  "use strict";
-  const NOW_ERROR = ${JSON.stringify(NOW_ERROR)};
-  const RANDOM_ERROR = ${JSON.stringify(RANDOM_ERROR)};
-  Math.random = function random() { throw new Error(RANDOM_ERROR); };
-  const RealDate = Date;
-  RealDate.now = function now() { throw new Error(NOW_ERROR); };
-  function WorkflowDate(...args) {
-    if (!new.target || args.length === 0) throw new Error(NOW_ERROR);
-    return Reflect.construct(RealDate, args, new.target);
-  }
-  WorkflowDate.now = RealDate.now;
-  WorkflowDate.parse = RealDate.parse;
-  WorkflowDate.UTC = RealDate.UTC;
-  WorkflowDate.prototype = RealDate.prototype;
-  RealDate.prototype.constructor = WorkflowDate;
-  Object.freeze(RealDate);
-  globalThis.Date = WorkflowDate;
-})()`;
+/**
+ * Runs inside the realm, ahead of the script body, on a single line.
+ *
+ * One line matters: the body is compiled at `\n` + line 1, and the host passes
+ * `lineOffset: -1` so reported line numbers match the file the author wrote. Any
+ * newline in here shifts every stack frame in every workflow script.
+ */
+const DETERMINISM_PRELUDE =
+  "const Date = (function () {" +
+  " const RealDate = globalThis.Date;" +
+  " const die = function (what) {" +
+  " throw new Error(what + \" is unavailable in workflow scripts (breaks resume)." +
+  " Stamp results after the workflow returns, or pass timestamps via `args`.\");" +
+  " };" +
+  " RealDate.now = function () { return die(\"Date.now()\"); };" +
+  " Math.random = function () { return die(\"Math.random()\"); };" +
+  " return class WorkflowDate extends RealDate {" +
+  " constructor() { if (arguments.length === 0) die(\"new Date()\"); super(...arguments); }" +
+  " };" +
+  "})();";
 
 export const WORKER_SOURCE = `"use strict";
 
@@ -80,7 +73,7 @@ const vm = require("node:vm");
 
 const port = parentPort;
 const ITEM_CAP = workerData.itemCap;
-const DETERMINISM_SHIM = ${JSON.stringify(DETERMINISM_SHIM)};
+const PRELUDE = ${JSON.stringify(DETERMINISM_PRELUDE)};
 
 /* ------------------------------------------------------------------ *
  * RPC to the host
@@ -177,83 +170,11 @@ function flushProgress() {
 /* ------------------------------------------------------------------ *
  * The JSON boundary
  *
- * Two directions, two policies. What the *script hands out* — its return
- * value, a child's args and result — is copied for compatibility with Claude
- * Code, so a script written there returns the same value here. What it hands
- * *in* as configuration — \`opts.schema\` — is checked strictly, because a
- * schema that changes shape in transit is a schema the journal key and the
- * tool's parameters disagree about.
+ * Checked here rather than relying on structured clone, which happily
+ * carries cycles, BigInt and Maps that the progress log and the resume
+ * journal cannot represent. Rejecting loudly beats writing a journal
+ * that will not replay.
  * ------------------------------------------------------------------ */
-
-/**
- * The VM-boundary copy Claude Code scripts expect: own enumerable keys only, so \`toJSON\` is
- * never called and a Date, Map, Set or class instance arrives as \`{}\` plus its
- * own fields. A function property is dropped and a function array slot becomes
- * \`undefined\`; a \`__proto__\` key is skipped; a getter that throws loses its
- * property. Shared references and cycles are preserved, which is what lets the
- * stringify that follows reject a cycle instead of recursing forever.
- */
-function toPlain(root) {
-  const seen = new Map();
-  function copy(value) {
-    if (typeof value === "function") return undefined;
-    if (value === null || typeof value !== "object") return value;
-    const hit = seen.get(value);
-    if (hit !== undefined) return hit;
-    if (Array.isArray(value)) {
-      const out = [];
-      seen.set(value, out);
-      const length = value.length;
-      for (let i = 0; i < length; i++) {
-        let item;
-        try {
-          item = value[i];
-        } catch {
-          item = undefined;
-        }
-        out[i] = copy(item);
-      }
-      return out;
-    }
-    const out = {};
-    seen.set(value, out);
-    let keys;
-    try {
-      keys = Object.keys(value);
-    } catch {
-      return out;
-    }
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      if (key === "__proto__") continue;
-      let item;
-      try {
-        item = value[key];
-      } catch {
-        continue;
-      }
-      if (typeof item === "function") continue;
-      out[key] = copy(item);
-    }
-    return out;
-  }
-  return copy(root);
-}
-
-/** The copy as JSON. Only a cycle or a BigInt can fail here. */
-function toJson(value, what) {
-  try {
-    return JSON.stringify(toPlain(value));
-  } catch (error) {
-    throw new Error(what + " cannot be serialized: " + describe(error));
-  }
-}
-
-/** The copy re-materialised in the script's realm, for a child's args and result. */
-function toRealmCopy(value, what) {
-  const json = toJson(value, what);
-  return json === undefined ? undefined : realmParse(json);
-}
 
 let realmObjectPrototype = null;
 /**
@@ -300,7 +221,10 @@ function assertBoundary(value, path, seen) {
     if (!Number.isFinite(value)) throw boundaryError("a non-finite number", path);
     return;
   }
-  if (kind === "undefined") throw boundaryError("undefined", path);
+  if (kind === "undefined") {
+    if (path === "the workflow result") return;
+    throw boundaryError("undefined", path);
+  }
   if (kind === "bigint") throw boundaryError("a BigInt", path);
   if (kind === "symbol") throw boundaryError("a symbol", path);
   if (kind === "function") throw boundaryError("a function", path);
@@ -511,8 +435,8 @@ function makeScope(name, depth) {
   scope.parallel = function (thunks) {
     return parallelIn(scope, thunks);
   };
-  scope.pipeline = function (items, ...stages) {
-    return pipelineIn(scope, items, stages);
+  scope.pipeline = function (items) {
+    return pipelineIn(scope, items, Array.prototype.slice.call(arguments, 1));
   };
   scope.console = makeConsole(scope);
   return scope;
@@ -644,15 +568,15 @@ async function agentIn(scope, prompt, opts) {
         "agent() opts.resume and opts.effort are mutually exclusive: a resumed agent keeps the reasoning effort it was started with."
       );
     }
+    if (disallowedTools !== undefined) {
+      throw new Error(
+        "agent() opts.resume and opts.disallowedTools are mutually exclusive: a resumed agent keeps the tool set it was started with."
+      );
+    }
     if (schema !== undefined) {
       throw new Error(
         "agent() opts.resume and opts.schema are mutually exclusive: a resumed child re-prompts the session it "
           + "already had, whose tool set was fixed when it started — it has no StructuredOutput tool to answer through."
-      );
-    }
-    if (disallowedTools !== undefined) {
-      throw new Error(
-        "agent() opts.resume and opts.disallowedTools are mutually exclusive: a resumed agent keeps the tool set it was started with."
       );
     }
     if (gate !== undefined) {
@@ -684,7 +608,7 @@ async function agentIn(scope, prompt, opts) {
   if (schema === undefined) return result;
   // Parsed with the realm's own JSON.parse so the script gets an object whose
   // prototype is its own — \`x instanceof Object\` and \`x.list instanceof Array\`
-  // both hold.
+  // both hold, and it survives assertBoundary if the script returns it.
   try {
     return realmParse(result);
   } catch (error) {
@@ -696,9 +620,7 @@ async function agentIn(scope, prompt, opts) {
 /**
  * A barrier: every thunk starts now, and nothing past the await runs until all
  * of them have settled. A thunk that throws resolves to null rather than
- * failing its siblings — the script filters, it does not try/catch — and
- * leaves a \`parallel[i] failed: …\` log line, so the null
- * is not silent. Per scope, so a nested child's line carries its prefix.
+ * failing its siblings — the script filters, it does not try/catch.
  */
 async function parallelIn(scope, thunks) {
   const list = toList(thunks, "parallel(thunks)");
@@ -727,12 +649,10 @@ async function parallelIn(scope, thunks) {
  * a barrier makes every stage wait on its slowest sibling, and with agents in
  * the stages that latency is measured in minutes.
  *
- * A stage that throws drops that item to null, skips its remaining stages and
- * logs \`pipeline[i] failed: …\`. A stage that *returns* null also ends the
- * item's chain — the next stage would otherwise spend an
- * agent on "verify null" — and so does a null item. An item that is a promise
- * is awaited before stage one. Every stage sees (previousResult,
- * originalItem, index).
+ * A stage that throws drops that item to null and skips its remaining stages.
+ * A stage that *returns* null ends the item's chain too — the next stage would
+ * otherwise spend an agent on "verify null" — and so does a null item.
+ * Every stage sees (previousResult, originalItem, index).
  */
 async function pipelineIn(scope, items, stages) {
   const list = toList(items, "pipeline(items, ...stages)");
@@ -743,17 +663,17 @@ async function pipelineIn(scope, items, stages) {
   }
   const settled = await Promise.all(
     list.map(async function (item, index) {
-      try {
-        let value = await item;
-        for (let s = 0; s < stages.length && value !== null; s++) {
+      let value = item;
+      for (let s = 0; s < stages.length && value !== null; s++) {
+        try {
           value = await stages[s](value, item, index);
+        } catch (error) {
+          if (isFatal(error)) throw error;
+          reportFailure(scope, "pipeline[" + index + "] failed: " + describe(error));
+          return null;
         }
-        return value;
-      } catch (error) {
-        if (isFatal(error)) throw error;
-        reportFailure(scope, "pipeline[" + index + "] failed: " + describe(error));
-        return null;
       }
+      return value;
     })
   );
   return toRealmArray(settled);
@@ -796,9 +716,7 @@ async function workflowIn(scope, nameOrRef, args) {
   }
 
   const label = ref.name !== undefined ? ref.name : ref.scriptPath;
-  // A copy, as Claude Code scripts expect: the child must not be able to
-  // mutate the parent's object through its \`args\`.
-  const childArgs = toRealmCopy(args, 'workflow("' + label + '") args');
+  if (args !== undefined) checkBoundary(args, 'workflow("' + label + '") args');
 
   if (nestedCount >= workerData.nestedCap) {
     // Fatal, like the agent cap: a limit that silently drops work would be
@@ -832,14 +750,14 @@ async function workflowIn(scope, nameOrRef, args) {
   let run;
   try {
     const compiled = new vm.Script(
-      // The body runs in an inner function, so its own declarations shadow
-      // these parameters instead of colliding with them — Claude Code hands a
-      // child the same names as globals, which a \`const pipeline\` may shadow.
-      // \`meta\` is not a parameter: the body opens with its own
-      // \`const meta = { ... }\` (extractMeta strips only the \`export\`).
-      "(async (agent, phase, log, workflow, console, args, parallel, pipeline) => {'use strict'; return (async () => {\\n"
-        + loaded.body
-        + "\\n})(); })",
+      // \`meta\` is deliberately not a parameter: the body still opens with its
+      // own \`const meta = { ... }\` (extractMeta strips only the \`export\`), so a
+      // parameter of that name would collide with it.
+      // Strict mode, as in Claude Code: a script that assigns to an undeclared
+ // name fails at the line that did it instead of creating a global that
+ // outlives the call. PRELUDE stays on this line so body still lands on
+ // line 2, which is what lineOffset: -1 below undoes.
+ "(async (agent, phase, log, workflow, console, args, parallel, pipeline) => {'use strict';" + PRELUDE + "\\n" + loaded.body + "\\n})",
       { filename: "workflow:" + loaded.name + ".js", lineOffset: -1 }
     );
     run = compiled.runInContext(realmContext);
@@ -848,11 +766,10 @@ async function workflowIn(scope, nameOrRef, args) {
   }
 
   const value = await run(
-    child.agent, child.phase, child.log, child.workflow, child.console, childArgs, child.parallel, child.pipeline
+    child.agent, child.phase, child.log, child.workflow, child.console, args, child.parallel, child.pipeline
   );
-  // Refused as a script's own result is, rather than copied to undefined.
-  if (typeof value === "function") throw new Error('workflow("' + label + '") result cannot be a function');
-  return toRealmCopy(value, 'the result of workflow("' + label + '")');
+  checkBoundary(value, 'the result of workflow("' + label + '")');
+  return value;
 }
 
 /**
@@ -886,9 +803,8 @@ function makeBudget() {
  * The \`setTimeout\` / \`clearTimeout\` globals, for compatibility with Claude
  * Code scripts: the delay coerced to a number, ids rather than handles, and a
  * callback that throws — or, being async, rejects — swallowed rather than
- * failing the run. Nothing clears them on
- * settle or abort because nothing has to — the host terminates this worker
- * either way.
+ * failing the run. A callback that surfaced an error would abort a run that
+ * has already moved on past the line that armed it.
  */
 function makeTimers() {
   const handles = new Map();
@@ -903,9 +819,8 @@ function makeTimers() {
         id,
         setTimeout(function () {
           handles.delete(id);
-          // A timer callback cannot fail the run. Through a promise, so an
-          // async callback's rejection is caught too rather than surfacing as
-          // an unhandled rejection that kills the worker.
+          // Through a promise, so an async callback's rejection is caught too
+          // rather than surfacing as an unhandled rejection in the worker.
           Promise.resolve().then(callback).catch(function () {});
         }, Number(ms) || 0)
       );
@@ -916,6 +831,14 @@ function makeTimers() {
       if (handle === undefined) return;
       handles.delete(id);
       clearTimeout(handle);
+    },
+    // Called once the run is decided: a timer still armed then could only
+    // emit progress for a run the host has stopped listening to, and holding
+    // one open is the difference between a settled run and a worker that will
+    // not exit.
+    cancelAll: function () {
+      for (const handle of handles.values()) clearTimeout(handle);
+      handles.clear();
     },
   };
 }
@@ -952,7 +875,6 @@ async function main() {
     codeGeneration: { strings: false, wasm: false },
   });
 
-  vm.runInContext(DETERMINISM_SHIM, context);
   realmObjectPrototype = vm.runInContext("Object.prototype", context);
   realmNewArray = vm.runInContext("(function () { return []; })", context);
   realmPush = vm.runInContext("(function (array, value) { array.push(value); })", context);
@@ -965,21 +887,28 @@ async function main() {
   sandbox.meta = realmParse(workerData.metaJson);
   sandbox.args = workerData.argsJson === undefined ? undefined : realmParse(workerData.argsJson);
 
-  const script = new vm.Script("(async () => {'use strict';\\n" + workerData.body + "\\n})()", {
+  const script = new vm.Script("(async () => {'use strict';" + PRELUDE + "\\n" + workerData.body + "\\n})()", {
     filename: "workflow.js",
-    // The wrapper, strict directive included, adds exactly one line above the
-    // body; undo it so a thrown error points at the line the author wrote.
-    // Strict: a Claude Code workflow script must not be relying on
-    // sloppy-mode leniency here.
+    // The wrapper adds exactly one line above the body; undo it so a thrown
+    // error points at the line the author wrote.
     lineOffset: -1,
   });
 
-  const value = await script.runInContext(context);
-  // The one value refused outright; everything else is copied.
-  if (typeof value === "function") throw new Error("workflow result cannot be a function");
-  const resultJson = toJson(value, "the workflow result");
+  let value;
+  try {
+    value = await script.runInContext(context);
+    checkBoundary(value, "the workflow result");
+  } finally {
+    // The run is decided, one way or the other: anything the script armed and
+    // never awaited is dropped rather than allowed to fire into a host that
+    // has already been told the result.
+    timers.cancelAll();
+  }
   flushProgress();
-  port.postMessage({ type: "complete", resultJson: resultJson });
+  port.postMessage({
+    type: "complete",
+    resultJson: value === undefined ? undefined : JSON.stringify(value),
+  });
 }
 
 main().catch(function (error) {

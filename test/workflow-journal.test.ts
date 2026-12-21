@@ -71,13 +71,15 @@ describe("journalKey", () => {
   });
 
   it("keys disallowedTools only when present, so older journals still replay", () => {
-    // The slot is conditional like the schema one: an unconditional slot
-    // would re-key every entry already on disk.
-    const legacy = createHash("sha256").update(JSON.stringify(["a", null, null, null, null, null, null, null])).digest("hex");
+    // The slot is conditional like the schema one: an unconditional slot would
+    // re-key every entry already on disk and throw away every recorded answer.
+    const legacy = createHash("sha256")
+      .update(JSON.stringify(["a", null, null, null, null, null, null, null]))
+      .digest("hex");
     expect(journalKey({ prompt: "a" })).toBe(legacy.slice(0, 32));
     expect(journalKey({ prompt: "a", disallowedTools: ["Bash"] })).not.toBe(journalKey({ prompt: "a" }));
     expect(journalKey({ prompt: "a", disallowedTools: ["Bash"] })).not.toBe(
-      journalKey({ prompt: "a", disallowedTools: ["Write"] }),
+      journalKey({ prompt: "a", disallowedTools: ["Write"] })
     );
   });
 
@@ -123,17 +125,6 @@ describe("journal files", () => {
     writeFileSync(path, '{"index":"one","key":"k","ok":true}\n[]\nnull\n', "utf-8");
     expect(readJournal(path)).toEqual([]);
   });
-
-  it("reads a failure reason, accepts entries without one, and drops a non-string one", () => {
-    const path = join(dir, "failures.jsonl");
-    const entries: WorkflowJournalEntry[] = [
-      { index: 0, key: "old", ok: false },
-      { index: 1, key: "new", ok: false, error: "rate_limit_error" },
-    ];
-    for (const entry of entries) appendJournal(path, entry);
-    writeFileSync(path, `${readFileSync(path, "utf-8")}{"index":2,"key":"bad","ok":false,"error":42}\n`, "utf-8");
-    expect(readJournal(path)).toEqual(entries);
-  });
 });
 
 describe("replay", () => {
@@ -164,6 +155,20 @@ describe("replay", () => {
     expect(result.value).toEqual(["live:first", "live:second"]);
     expect(result.replayedCount).toBe(2);
     expect(second.calls, "a full cache hit must not reach the manager at all").toHaveLength(0);
+  });
+
+  it("re-spawns a call whose disallowedTools changed", async () => {
+    // A cached answer produced with Bash available is not an answer for a run
+    // that took Bash away.
+    const first = recorder();
+    await run('return await agent("audit");', { host: stubHost().host, journal: first });
+
+    const second = stubHost();
+    const narrowed = 'return await agent("audit", { disallowedTools: ["Bash"] });';
+    const result = await run(narrowed, { host: second.host, journal: { entries: first.entries } });
+
+    expect(result.replayedCount).toBe(0);
+    expect(second.calls.map(c => c.disallowedTools)).toEqual([["Bash"]]);
   });
 
   it("runs live from the first changed call, and no earlier", async () => {
@@ -202,7 +207,7 @@ describe("replay", () => {
     const failing = stubHost(() => (attempt++ === 1 ? { ok: false, error: "boom" } : { ok: true, text: "fine" }));
     await run(twoAgents, { host: failing.host, journal: first });
 
-    expect(first.entries[1]).toEqual({ index: 1, key: first.entries[1].key, ok: false, error: "boom" });
+    expect(first.entries[1]).toEqual({ index: 1, key: first.entries[1].key, ok: false });
 
     const second = stubHost(() => ({ ok: true, text: "retried" }));
     const result = await run(twoAgents, { host: second.host, journal: { entries: first.entries } });

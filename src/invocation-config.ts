@@ -1,5 +1,4 @@
-import { StringEnum } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+import { Type } from "@sinclair/typebox";
 import type { AgentConfig, IsolationMode, JoinMode, ThinkingLevel } from "./types.js";
 
 /**
@@ -16,7 +15,7 @@ import type { AgentConfig, IsolationMode, JoinMode, ThinkingLevel } from "./type
  * obvious one to reach for.
  *
  * The wording tracks Claude Code's own `isolation` parameter, whose phrasing
- * models have the most exposure to: one description on the enum rather than
+ * models have the most exposure to: one description on the union rather than
  * per-value ones, opening "Isolation mode.", then a sentence per value in
  * schema order, each with its caveats in a trailing parenthetical. Two clauses
  * are ours, because our shape is not theirs — `"off"` has no counterpart there
@@ -25,17 +24,10 @@ import type { AgentConfig, IsolationMode, JoinMode, ThinkingLevel } from "./type
  * #231 fell into. Deliberately absent is any "only use a worktree when…"
  * restriction: Claude Code's `Agent` tool states the capability and stops, and
  * a second legal value is what lets a model decline one, not being told to.
- *
- * Serialized as a plain string enum (pi-ai's `StringEnum`), not a union of
- * literals. `Type.Union` of `Type.Literal`s becomes an `anyOf` of `const`
- * branches, which pi's own extension guide flags as not working with Google. In
- * #467 a relay in front of Gemini rejected it with a 400 once a top-level `type`
- * sat beside that `anyOf`; since the tool definition goes out with every
- * request, every turn failed. `{ type: "string", enum }` passed.
  */
 const isolationParamShape = {
   isolation: Type.Optional(
-    StringEnum(["off", "worktree"] as const, {
+    Type.Union([Type.Literal("off"), Type.Literal("worktree")], {
       description:
         'Isolation mode. Default "off". "off" runs the agent in the current checkout, the same as omitting the field. "worktree" creates a temporary git worktree so the agent works on an isolated copy of the repo (a copy cannot see uncommitted or staged changes in the main checkout).',
     }),
@@ -93,9 +85,9 @@ interface ResolveOptions {
    *
    * Top-level callers pass the `backgroundByDefault` setting (default `true`,
    * following Claude Code). Nested callers pass `false` unconditionally: a
-   * nested child has no notification path to the main session, only the
-   * runner's drain back into its parent, so an unqualified nested spawn returns
-   * its result inline. Both call sites pass it explicitly; the `false` fallback only covers
+   * detached child is killed by `abortOwnedChildren` when its parent settles
+   * and has no notification path of its own, so backgrounding one loses its
+   * work. Both call sites pass it explicitly; the `false` fallback only covers
    * a caller that supplies no options at all, which in-tree means tests.
    */
   defaultRunInBackground?: boolean;
