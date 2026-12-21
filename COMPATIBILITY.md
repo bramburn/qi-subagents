@@ -109,3 +109,22 @@ The snapshot records a **point in time** of qi's API: `forkBaseline` and `qiVers
 stamped into the file. Regenerate it when qi moves, and review the diff — a vanished symbol
 is a breaking change for this branch, and an added one is newly available. Never hand-edit
 it.
+
+## Releasing
+
+Publishing runs from GitHub Actions (`.github/workflows/publish.yml`) via npm **Trusted
+Publishing** (OIDC), with no npm token stored in the repository. The npm package
+`qi-subagents` has one trusted publisher registered: GitHub Actions, repository
+`bramburn/qi-subagents`, workflow file `publish.yml`.
+
+1. Bump `version` in `package.json`/`package-lock.json` and add the `CHANGELOG.md` entry.
+2. Commit and push to `qi-0.19.0` and merge into `master` (both carry the same tree).
+3. Publish a GitHub release tagged `v<version>` on that commit:
+   `gh release create vX.Y.Z --target master --title vX.Y.Z --notes "..."`.
+4. The workflow checks the tag matches `package.json`, runs `prepublishOnly` (lint,
+   typecheck, `test:compat`, build), then publishes with provenance.
+
+npm holds new versions for a short automated review after upload: until it finishes,
+`npm view qi-subagents@X.Y.Z` returns 404 (and a brand-new package only shows the public
+`0.0.0-stage` placeholder). Re-publishing the same version returns `E409`; wait and
+re-read the registry instead.
