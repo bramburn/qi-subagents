@@ -33,7 +33,7 @@ https://github.com/user-attachments/assets/8685261b-9338-4fea-8dfe-1c590d5df543
 - **Tool denylist** — block specific tools via `disallowed_tools` frontmatter
 - **Styled completion notifications** — background agent results render as themed, compact notification boxes (icon, stats, result preview) instead of raw XML. Expandable to show full output. Group completions render each agent individually
 - **Event bus** — lifecycle events (`subagents:created`, `started`, `completed`, `failed`, `steered`, `compacted`) emitted via `pi.events`, enabling other extensions to react to sub-agent activity
-- **Cross-extension RPC** — other pi extensions can spawn, stop, and join subagents via the `pi.events` event bus (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`). Standardized reply envelopes with protocol versioning. Emits `subagents:ready` on session start. **[Full reference](https://github.com/tintinweb/pi-subagents/blob/master/docs/rpc.md)**
+- **Cross-extension RPC** — other pi extensions can spawn, stop, steer, and join subagents via the `pi.events` event bus (`subagents:rpc:ping`, `subagents:rpc:spawn`, `subagents:rpc:stop`, `subagents:rpc:consume`, `subagents:rpc:list`, `subagents:rpc:get`, `subagents:rpc:steer`). Standardized reply envelopes with protocol versioning, and a `features` array on `ping` for capability detection. Emits `subagents:ready` on session start. **[Full reference](https://github.com/tintinweb/pi-subagents/blob/master/docs/rpc.md)**
 - **Schedule subagents** — pass `schedule` to the `Agent` tool to fire on cron / interval / one-shot. Session-scoped jobs with PID-locked persistence; results land via the same `subagent-notification` followUp path as manual background completions; manage via `/agents → Scheduled jobs`
 - **Model scope enforcement** — opt-in validation that subagent model choices stay within your pi `enabledModels` allowlist (sourced from `/scoped-models`, with both global and project-local pi settings honored). Caller-supplied out-of-scope → hard error to orchestrator; frontmatter-pinned out-of-scope → warning + runs anyway (frontmatter authoritative). Toggle via `/agents → Settings → Scope models`
 
@@ -729,7 +729,7 @@ Agent lifecycle events are emitted via `pi.events.emit()` so other extensions ca
 |-------|------|------------|
 | `subagents:created` | `Agent`-tool background spawn, or a detached resume — **not** cross-extension RPC, scheduler, or `@handle` spawns, which are first seen at `subagents:started` | `id`, `type`, `description`, `isBackground` (always `true`) |
 | `subagents:started` | Agent transitions to running (including queued→running) | `id`, `type`, `description` |
-| `subagents:completed` | Agent finished successfully (background and foreground) | `id`, `type`, `description`, `status`, `durationMs`, `tokens` (display total, `{ input, output, total }` — see the note below), `usage` (the run's spend as a pi `Usage`: token components including `cacheRead`, plus `cost.total` in USD; absent when nothing was spent), `toolUses`, `result` |
+| `subagents:completed` | Agent finished successfully (background and foreground) | `id`, `type`, `description`, `status`, `durationMs`, `tokens` (display total, `{ input, output, total }` — see the note below), `usage` (the run's spend as a pi `Usage`: token components including `cacheRead`, plus `cost.total` in USD; absent when nothing was spent), `toolUses`, `result`, plus `sessionFile` (the child's transcript path, when known) and `structuredJson` (a schema'd child's validated output, when the run used one) — both omitted when absent |
 | `subagents:failed` | Agent errored, stopped, or aborted (background and foreground) | identical payload to `subagents:completed` — both are built by the same formatter, so `error` and `status` are present on that row too, just empty |
 | `subagents:steered` | Steering message accepted — fires for a *queued* steer as well as a delivered one | `id`, `message` |
 | `subagents:compacted` | Agent's session successfully compacted | `id`, `type`, `description`, `reason` (`"manual"` / `"threshold"` / `"overflow"`), `tokensBefore`, `compactionCount` |
@@ -759,7 +759,7 @@ Listen for `subagents:ready` to know when RPC handlers are available:
 
 ```typescript
 pi.events.on("subagents:ready", () => {
-  // RPC handlers are registered — safe to call ping/spawn/stop
+  // RPC handlers are registered — safe to call ping/spawn/stop/consume/list/get/steer
 });
 ```
 
@@ -767,16 +767,18 @@ pi.events.on("subagents:ready", () => {
 
 ### Ping
 
-Check if the subagents extension is loaded and get the protocol version:
+Check if the subagents extension is loaded, get the protocol version, and see which additive features this build supports:
 
 ```typescript
 const requestId = crypto.randomUUID();
 const unsub = pi.events.on(`subagents:rpc:ping:reply:${requestId}`, (reply) => {
   unsub();
-  if (reply.success) console.log("Protocol version:", reply.data.version);
+  if (reply.success) console.log("Protocol version:", reply.data.version, "Features:", reply.data.features);
 });
 pi.events.emit("subagents:rpc:ping", { requestId });
 ```
+
+`features` is append-only: check `features.includes("...")` rather than comparing versions, and treat a missing array as a build older than every feature. The envelope and method contracts are still protocol version `2`.
 
 ### Spawn
 
@@ -828,6 +830,49 @@ pi.events.emit("subagents:rpc:consume", { requestId: crypto.randomUUID(), agentI
 ```
 
 This is the bus-side half of what `get_subagent_result` does when it returns a result. A caller that joins an agent on `subagents:completed` and reports the result itself should consume it — otherwise the notification lands after the parent has already answered, costing a turn to dismiss. Fire-and-forget is the intended use: the reply carries nothing to act on, and the channel is outside the `subagents:rpc:ping` version handshake, so a caller can send it unconditionally and an older extension that has no handler simply keeps notifying. Consuming a running or unknown agent is refused (`success: false`) and changes nothing — a running agent has no result to have been read, and its notification is still the caller's only signal that it finished.
+
+### List
+
+Snapshot every agent this session's manager holds — top-level, nested, and workflow children alike:
+
+```typescript
+const requestId = crypto.randomUUID();
+const unsub = pi.events.on(`subagents:rpc:list:reply:${requestId}`, (reply) => {
+ unsub();
+ if (reply.success) console.log(reply.data.agents);
+});
+pi.events.emit("subagents:rpc:list", { requestId });
+```
+
+### Get
+
+Snapshot one agent by ID (`Agent not found` when it has been evicted):
+
+```typescript
+const requestId = crypto.randomUUID();
+const unsub = pi.events.on(`subagents:rpc:get:reply:${requestId}`, (reply) => {
+ unsub();
+ if (!reply.success) console.error("Get failed:", reply.error);
+});
+pi.events.emit("subagents:rpc:get", { requestId, agentId: "agent-id-here" });
+```
+
+`list` and `get` return the same info object the lifecycle events carry (`id`, `type`, `description`, `status`, `durationMs`, `tokens`, `usage`, `toolUses`, `result`/`error`, plus `sessionFile`/`structuredJson` when the record has them). They are reads, so owned agents (nested and workflow children) are included — filter on `description` or your own spawned ids. Mutations (`stop`, `consume`, `steer`) refuse an agent this session does not own.
+
+### Steer
+
+Deliver a message to a running or queued agent's conversation — what `steer_subagent` does:
+
+```typescript
+const requestId = crypto.randomUUID();
+const unsub = pi.events.on(`subagents:rpc:steer:reply:${requestId}`, (reply) => {
+ unsub();
+ if (!reply.success) console.error("Steer failed:", reply.error); // e.g. "Agent is not running"
+});
+pi.events.emit("subagents:rpc:steer", { requestId, agentId: "agent-id-here", message: "focus on the auth path" });
+```
+
+The message must be a non-empty string after trimming, and the agent must be one this session owns and still running — a settled agent, a nested child, or a workflow child is refused with an error envelope.
 
 Reply channels are scoped per `requestId`, so concurrent requests don't interfere.
 
