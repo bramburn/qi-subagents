@@ -1,6 +1,6 @@
 {
   "name": "qi-subagents",
-  "version": "0.19.4",
+  "version": "0.19.5",
   "description": "A qi/pi extension bringing Claude Code-like sub-agents and workflow orchestration to qi (parallel execution, live widget, fleet view, custom agent types, mid-run steering, dynamic workflows, cross-extension RPC). qi-compatible fork of tintinweb/pi-subagents pinned to upstream 0.19.0.",
   "author": "bramburn",
   "contributors": [

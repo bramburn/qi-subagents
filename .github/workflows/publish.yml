@@ -1,0 +1,46 @@
+name: publish
+
+# Publishes to npm via Trusted Publishing (GitHub OIDC) — no NPM_TOKEN secret.
+# The npm trusted-publisher entry for qi-subagents must name this repository and
+# this workflow file (`publish.yml`). Trigger by publishing a GitHub release
+# whose tag is `v<package.json version>`, or manually via workflow_dispatch.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+
+      # Trusted Publishing needs npm >= 11.5.1.
+      - name: Upgrade npm
+        run: npm install -g npm@latest
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          test "v${VERSION}" = "${GITHUB_REF_NAME}" || {
+            echo "release tag ${GITHUB_REF_NAME} does not match package.json version ${VERSION}"
+            exit 1
+          }
+
+      # prepublishOnly runs lint, typecheck, test:compat and build.
+      - name: Publish
+        run: npm publish --provenance --access public

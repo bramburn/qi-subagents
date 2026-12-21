@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.5] - 2026-12-21
+
+### Added
+
+- **Trusted-publishing release workflow (`.github/workflows/publish.yml`)** — creating a GitHub release tagged `v<package.json version>` (or a manual `workflow_dispatch`) publishes via npm Trusted Publishing (GitHub OIDC, no `NPM_TOKEN`) with provenance. The workflow rejects a tag that does not match the package version; `prepublishOnly` still runs lint, typecheck, `test:compat` and build before upload. Registered on npm for `bramburn/qi-subagents` / `publish.yml`.
+
 ## [0.19.4] - 2026-12-21
 
 ### Changed
