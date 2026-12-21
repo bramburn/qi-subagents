@@ -15,7 +15,7 @@ therefore cherry-picked onto this branch one at a time, and this document plus
 `test/qi-compat.test.ts` are the filter that keeps a pick from silently importing a 1.x
 mechanism.
 
-Fork publication: `bramburn/pi-subagents`, release branch `qi-0.19.0`.
+Fork publication: `bramburn/qi-subagents` (npm package **`qi-subagents`**), release branch `qi-0.19.0`.
 
 ## How qi resolves our imports
 
