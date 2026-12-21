@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.3] - 2026-12-21
+
+### Added
+
+- **Cross-extension RPC: `list`, `get`, `steer` and `ping.features`** — an external orchestrator can now enumerate agents, read one snapshot, and steer a running agent without racing the lifecycle events. `ping` replies with a `features` array (`consume`, `list`, `get`, `steer`, `payload-structured-json`, `payload-session-file`) so a caller can detect what the build supports; reads include owned agents, while `stop`/`consume`/`steer` still refuse anything this session does not own.
+- **`sessionFile` and `structuredJson` on the agent info payload** — the lifecycle events (`subagents:completed` / `subagents:failed`) and the new `get`/`list` snapshots share one builder, and carry a child's transcript path and schema'd output when it has them.
+
 ## [0.19.2] - 2026-12-20
 
 ### Added

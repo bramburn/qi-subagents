@@ -1,8 +1,8 @@
 /**
  * Cross-extension RPC handlers for the subagents extension.
  *
- * Exposes ping, spawn, stop, and consume RPCs over the pi.events event bus,
- * using per-request scoped reply channels.
+ * Exposes ping, spawn, stop, consume, steer, get, and list RPCs over the
+ * pi.events event bus, using per-request scoped reply channels.
  *
  * Reply envelope follows pi-mono convention:
  *   success → { success: true, data?: T }
@@ -16,6 +16,7 @@
 import { isTopLevelAgent } from "./agent-manager.js";
 import { type ModelRegistry, resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
+import { toSubagentInfo } from "./subagent-info.js";
 import type { AgentRecord } from "./types.js";
 
 /** Minimal event bus interface needed by the RPC handlers. */
@@ -32,18 +33,45 @@ export type RpcReply<T = void> =
 /** RPC protocol version — bumped when the envelope or method contracts change. */
 export const PROTOCOL_VERSION = 2;
 
-/** Minimal AgentManager interface needed by the spawn/stop/consume RPCs. */
+/**
+ * What this build supports, on the `ping` reply. The envelope and method
+ * contracts are still `PROTOCOL_VERSION` 2; these name the additive features a
+ * caller may need to detect. A missing `features` array means a build older
+ * than all of them. Append only: a consumer checks `features.includes(...)`.
+ */
+export const FEATURES = [
+  "consume",
+  "list",
+  "get",
+  "steer",
+  "payload-structured-json",
+  "payload-session-file",
+] as const;
+
+/**
+ * The AgentManager surface the RPC handlers use. Still a view rather than the
+ * full manager, but no longer shallow: `get`/`list` snapshot the whole record
+ * (`toSubagentInfo`), and `steer` must go through the manager's own steer path
+ * — the same one `SubagentSteer` uses — not a second one built here.
+ */
 export interface SpawnCapable {
   spawn(pi: unknown, ctx: unknown, type: string, prompt: string, options: any): string;
   /** Resolves once the spawned agent is running; rejects on a startup failure. */
   awaitStartup(id: string): Promise<void>;
   abort(id: string): boolean;
   /**
-   * The record behind an id, for the stop handler's ownership check. Narrowed
-   * to the two fields `isTopLevelAgent` reads, so the RPC layer keeps its
-   * deliberately shallow view of the manager.
+   * The record behind an id: the stop/steer ownership checks, and what `get`
+   * and `list` turn into a `SubagentInfo` snapshot. Unfiltered — owned agents
+   * (nested and workflow children) included, so the caller filters.
    */
-  getRecord(id: string): Pick<AgentRecord, "parentAgentId" | "workflowId"> | undefined;
+  getRecord(id: string): AgentRecord | undefined;
+  /** Every record the manager holds, owned agents included, any status. */
+  listAgents(): AgentRecord[];
+  /**
+   * Deliver a message to a running or queued agent's conversation — what
+   * `steer_subagent` does. False when the agent is unknown or has settled.
+   */
+  steer(id: string, message: string): boolean;
   /**
    * Mark a settled agent's result as read by the caller, suppressing the
    * completion notification — what `get_subagent_result` does when it returns
@@ -54,8 +82,8 @@ export interface SpawnCapable {
 
 export interface RpcDeps {
   events: EventBus;
-  pi: unknown;                    // passed through to manager.spawn
-  getCtx: () => unknown | undefined;  // returns current ExtensionContext
+  pi: unknown; // passed through to manager.spawn
+  getCtx: () => unknown | undefined; // returns current ExtensionContext
   manager: SpawnCapable;
 }
 
@@ -64,6 +92,9 @@ export interface RpcHandle {
   unsubSpawn: () => void;
   unsubStop: () => void;
   unsubConsume: () => void;
+  unsubSteer: () => void;
+  unsubGet: () => void;
+  unsubList: () => void;
 }
 
 /**
@@ -84,21 +115,22 @@ function handleRpc<P extends { requestId: string }>(
       events.emit(`${channel}:reply:${params.requestId}`, reply);
     } catch (err: any) {
       events.emit(`${channel}:reply:${params.requestId}`, {
-        success: false, error: err?.message ?? String(err),
+        success: false,
+        error: err?.message ?? String(err),
       });
     }
   });
 }
 
 /**
- * Register ping, spawn, stop, and consume RPC handlers on the event bus.
- * Returns unsub functions for cleanup.
+ * Register ping, spawn, stop, consume, steer, get, and list RPC handlers on
+ * the event bus. Returns unsub functions for cleanup.
  */
 export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
   const { events, pi, getCtx, manager } = deps;
 
   const unsubPing = handleRpc(events, "subagents:rpc:ping", () => {
-    return { version: PROTOCOL_VERSION };
+    return { version: PROTOCOL_VERSION, features: [...FEATURES] };
   });
 
   const unsubSpawn = handleRpc<{ requestId: string; type: string; prompt: string; options?: any }>(
@@ -164,19 +196,25 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
     },
   );
 
+  // Only the session's own agents are this RPC's to stop or steer. A nested
+  // child or a workflow's agent is owned by something that is *waiting on it*,
+  // and aborting or redirecting it out from under that owner turns another
+  // extension's request into a failed step here. Defence in depth rather than
+  // a live hole: no RPC hands out agent ids, so a caller has no ordinary way
+  // to name one it does not own — but the guard is cheap and the id may leak
+  // some other way. Same refuse-what-we-should-not-touch stance as `consume`
+  // below. Reads (`get`, `list`) are deliberately NOT guarded: a snapshot may
+  // include owned agents and the caller filters.
+  const assertOwned = (agentId: string): void => {
+    const record = manager.getRecord(agentId);
+    if (!record) throw new Error("Agent not found");
+    if (!isTopLevelAgent(record)) throw new Error("Agent is owned by another agent or workflow");
+  };
+
   const unsubStop = handleRpc<{ requestId: string; agentId: string }>(
     events, "subagents:rpc:stop", ({ agentId }) => {
-      const record = manager.getRecord(agentId);
-      if (!record) throw new Error("Agent not found");
-      // Only the session's own agents are this RPC's to stop. A nested child or
-      // a workflow's agent is owned by something that is *waiting on it*, and
-      // aborting it out from under that owner turns another extension's stop
-      // into a failed step here. Defence in depth rather than a live hole: no
-      // RPC hands out agent ids, so a caller has no ordinary way to name one it
-      // does not own — but the guard is cheap and the id may leak some other
-      // way. Same refuse-what-we-should-not-touch stance as `consume` below.
-      if (!isTopLevelAgent(record)) throw new Error("Agent is owned by another agent or workflow");
-      // Not "not found" — the lookup above already proved it exists. `abort`
+      assertOwned(agentId);
+      // Not "not found" — `assertOwned` already proved it exists. `abort`
       // returns false only for a record that is neither running nor queued,
       // which is an agent that has already finished.
       if (!manager.abort(agentId)) throw new Error("Agent is not running");
@@ -194,5 +232,40 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
     },
   );
 
-  return { unsubPing, unsubSpawn, unsubStop, unsubConsume };
+  // An extension that spawned an agent over the bus and then learns something
+  // that agent needs — a second CI failure on the head it is already fixing, a
+  // review that landed mid-run — can hand it over instead of spawning a second
+  // agent for the same work or dropping the fact. Additive: a caller detects
+  // it through `FEATURES` on ping, not the version.
+  const unsubSteer = handleRpc<{ requestId: string; agentId: string; message: unknown }>(
+    events, "subagents:rpc:steer", ({ agentId, message }) => {
+      if (typeof message !== "string" || message.trim().length === 0) {
+        throw new Error("Steer message must be a non-empty string");
+      }
+      assertOwned(agentId);
+      if (!manager.steer(agentId, message)) throw new Error("Agent is not running");
+    },
+  );
+
+  // Snapshots, for a listener that joined after the lifecycle events it needed
+  // had already fired — bound late, or reloaded mid-run. Reads only, so owned
+  // agents are included: `assertOwned` guards only the mutations. There is no
+  // saved-record fallback in 0.19, so a record that has been evicted is
+  // `Agent not found`. Detected through `FEATURES` on ping, like steer.
+  const snapshot = (record: AgentRecord, now?: number) => toSubagentInfo(record, now);
+
+  const unsubGet = handleRpc<{ requestId: string; agentId: string }>(
+    events, "subagents:rpc:get", ({ agentId }) => {
+      const record = manager.getRecord(agentId);
+      if (!record) throw new Error("Agent not found");
+      return { agent: snapshot(record) };
+    },
+  );
+
+  const unsubList = handleRpc(events, "subagents:rpc:list", () => {
+    const now = Date.now();
+    return { agents: manager.listAgents().map(record => snapshot(record, now)) };
+  });
+
+  return { unsubPing, unsubSpawn, unsubStop, unsubConsume, unsubSteer, unsubGet, unsubList };
 }
