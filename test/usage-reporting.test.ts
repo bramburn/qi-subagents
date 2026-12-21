@@ -334,6 +334,19 @@ describe("reporting subagent usage back to the parent session", () => {
       expect(usage.totalTokens).toBe(150);
       expect(usage.cost.total).toBe(0);
     });
+
+    it("omits sessionFile and structuredJson the record does not have", async () => {
+        // The payload is built by toSubagentInfo: unknown values are omitted, not
+        // emitted as `undefined`, so a listener can probe with `in`.
+      const { pi, tools } = boot({});
+      runSpending({ input: 10, output: 5, cacheWrite: 0, cost: 0 });
+
+      await spawn(tools, "tc-1");
+
+      const payload = await completedPayload(pi);
+      expect("sessionFile" in payload).toBe(false);
+      expect("structuredJson" in payload).toBe(false);
+    });
   });
 
   it("reports spend through get_subagent_result too", async () => {

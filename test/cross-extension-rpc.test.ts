@@ -2,8 +2,26 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type EventBus, PROTOCOL_VERSION, type RpcDeps, registerRpcHandlers, type SpawnCapable } from "../src/cross-extension-rpc.js";
+import { type EventBus, FEATURES, PROTOCOL_VERSION, type RpcDeps, registerRpcHandlers, type SpawnCapable } from "../src/cross-extension-rpc.js";
 import { isScopeModelsEnabled, setScopeModelsEnabled } from "../src/model-scope.js";
+import type { AgentRecord } from "../src/types.js";
+
+/** Minimal completed record for the snapshot and ownership tests. */
+function makeRecord(over: Partial<AgentRecord> = {}): AgentRecord {
+  return {
+    id: "agent-42",
+    type: "general-purpose",
+    description: "do stuff",
+    status: "completed",
+    result: "done",
+    toolUses: 2,
+    startedAt: 1000,
+    completedAt: 2500,
+    lifetimeUsage: { input: 10, output: 5, cacheWrite: 0 },
+    compactionCount: 0,
+    ...over,
+  } as AgentRecord;
+}
 
 /** Simple in-process event bus for testing. */
 function createEventBus(): EventBus {
@@ -32,7 +50,9 @@ describe("cross-extension RPC", () => {
       spawn: vi.fn().mockReturnValue("agent-42"),
       awaitStartup: vi.fn().mockResolvedValue(undefined),
       abort: vi.fn().mockReturnValue(true),
-      getRecord: vi.fn().mockReturnValue({}),
+      getRecord: vi.fn().mockReturnValue(makeRecord()),
+      listAgents: vi.fn().mockReturnValue([]),
+      steer: vi.fn().mockReturnValue(true),
       consumeResult: vi.fn().mockReturnValue(true),
     };
     ctx = { session: true };
@@ -49,7 +69,33 @@ describe("cross-extension RPC", () => {
       events.emit("subagents:rpc:ping", { requestId: "req-1" });
 
       await vi.waitFor(() => expect(reply).toHaveBeenCalled());
-      expect(reply).toHaveBeenCalledWith({ success: true, data: { version: PROTOCOL_VERSION } });
+      expect(reply).toHaveBeenCalledWith({
+        success: true,
+        data: { version: PROTOCOL_VERSION, features: [...FEATURES] },
+      });
+    });
+
+    it("replies with version 2 and the advertised feature list", async () => {
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:ping:reply:req-feat", reply);
+      events.emit("subagents:rpc:ping", { requestId: "req-feat" });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({
+        success: true,
+        data: {
+          version: 2,
+          features: [
+            "consume",
+            "list",
+            "get",
+            "steer",
+            "payload-structured-json",
+            "payload-session-file",
+          ],
+        },
+      });
     });
 
     it("scopes replies — other requestIds do not receive it", async () => {
@@ -326,6 +372,284 @@ describe("cross-extension RPC", () => {
       await new Promise((r) => setTimeout(r, 20));
       expect(reply).not.toHaveBeenCalled();
       expect(manager.consumeResult).not.toHaveBeenCalled();
+    });
+  });
+
+  // --- get ---
+
+  describe("get RPC", () => {
+    it("returns a snapshot of the record, sessionFile and structuredJson included", async () => {
+      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(makeRecord({
+        sessionFile: "/tmp/sessions/agent-42.jsonl",
+        structuredJson: '{"ok":true}',
+      }));
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:get:reply:req-g1", reply);
+      events.emit("subagents:rpc:get", { requestId: "req-g1", agentId: "agent-42" });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      const call = (reply as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      expect(call.success).toBe(true);
+      expect(call.data.agent).toMatchObject({
+        id: "agent-42",
+        type: "general-purpose",
+        description: "do stuff",
+        result: "done",
+        status: "completed",
+        toolUses: 2,
+        durationMs: 1500,
+        tokens: { input: 10, output: 5, total: 15 },
+        sessionFile: "/tmp/sessions/agent-42.jsonl",
+        structuredJson: '{"ok":true}',
+      });
+    });
+
+    it("returns an owned agent's snapshot too — reads are not ownership-guarded", async () => {
+      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(
+        makeRecord({ parentAgentId: "agent-1" }),
+      );
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:get:reply:req-g2", reply);
+      events.emit("subagents:rpc:get", { requestId: "req-g2", agentId: "agent-42" });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      const call = (reply as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      expect(call.success).toBe(true);
+      expect(call.data.agent.id).toBe("agent-42");
+    });
+
+    it("throws Agent not found for an unknown id", async () => {
+      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:get:reply:req-g3", reply);
+      events.emit("subagents:rpc:get", { requestId: "req-g3", agentId: "nope" });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({ success: false, error: "Agent not found" });
+    });
+
+    it("unsub stops responding to get requests", async () => {
+      const { unsubGet } = registerRpcHandlers(deps);
+      unsubGet();
+
+      const reply = vi.fn();
+      events.on("subagents:rpc:get:reply:req-g4", reply);
+      events.emit("subagents:rpc:get", { requestId: "req-g4", agentId: "agent-42" });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(reply).not.toHaveBeenCalled();
+    });
+  });
+
+  // --- list ---
+
+  describe("list RPC", () => {
+    it("returns snapshots of every agent the manager holds", async () => {
+      (manager.listAgents as ReturnType<typeof vi.fn>).mockReturnValue([
+        makeRecord({ id: "a1", sessionFile: "/tmp/a1.jsonl" }),
+        makeRecord({ id: "a2", workflowId: "wf-1", structuredJson: '{"a":1}' }),
+      ]);
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:list:reply:req-l1", reply);
+      events.emit("subagents:rpc:list", { requestId: "req-l1" });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      const call = (reply as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      expect(call.success).toBe(true);
+      expect(call.data.agents).toHaveLength(2);
+      expect(call.data.agents.map((a: any) => a.id)).toEqual(["a1", "a2"]);
+      expect(call.data.agents[0].sessionFile).toBe("/tmp/a1.jsonl");
+      expect(call.data.agents[0].tokens).toEqual({ input: 10, output: 5, total: 15 });
+      expect(call.data.agents[1].structuredJson).toBe('{"a":1}');
+      expect("sessionFile" in call.data.agents[1]).toBe(false);
+    });
+
+    it("returns an empty list when the manager holds no agents", async () => {
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:list:reply:req-l2", reply);
+      events.emit("subagents:rpc:list", { requestId: "req-l2" });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({ success: true, data: { agents: [] } });
+    });
+
+    it("unsub stops responding to list requests", async () => {
+      const { unsubList } = registerRpcHandlers(deps);
+      unsubList();
+
+      const reply = vi.fn();
+      events.on("subagents:rpc:list:reply:req-l3", reply);
+      events.emit("subagents:rpc:list", { requestId: "req-l3" });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(reply).not.toHaveBeenCalled();
+    });
+  });
+
+  // --- steer ---
+
+  describe("steer RPC", () => {
+    it("passes the exact message to manager.steer", async () => {
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st1", reply);
+      events.emit("subagents:rpc:steer", {
+        requestId: "req-st1",
+        agentId: "agent-42",
+        message: "second CI failure on this head",
+      });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({ success: true });
+      expect(manager.steer).toHaveBeenCalledWith("agent-42", "second CI failure on this head");
+    });
+
+    it("rejects an empty message", async () => {
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st2", reply);
+      events.emit("subagents:rpc:steer", { requestId: "req-st2", agentId: "agent-42", message: "" });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({
+        success: false,
+        error: "Steer message must be a non-empty string",
+      });
+      expect(manager.steer).not.toHaveBeenCalled();
+    });
+
+    it("rejects a whitespace-only message", async () => {
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st3", reply);
+      events.emit("subagents:rpc:steer", { requestId: "req-st3", agentId: "agent-42", message: "   \n\t " });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({
+        success: false,
+        error: "Steer message must be a non-empty string",
+      });
+      expect(manager.steer).not.toHaveBeenCalled();
+    });
+
+    it("rejects a non-string message", async () => {
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st4", reply);
+      events.emit("subagents:rpc:steer", { requestId: "req-st4", agentId: "agent-42", message: 42 });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({
+        success: false,
+        error: "Steer message must be a non-empty string",
+      });
+      expect(manager.steer).not.toHaveBeenCalled();
+    });
+
+    it("says Agent is not running when steer returns false", async () => {
+      (manager.steer as ReturnType<typeof vi.fn>).mockReturnValue(false);
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st5", reply);
+      events.emit("subagents:rpc:steer", {
+        requestId: "req-st5",
+        agentId: "agent-42",
+        message: "nudge",
+      });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({ success: false, error: "Agent is not running" });
+    });
+
+    it("returns Agent not found for an unknown agent, like stop", async () => {
+      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(undefined);
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st6", reply);
+      events.emit("subagents:rpc:steer", {
+        requestId: "req-st6",
+        agentId: "nonexistent",
+        message: "nudge",
+      });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({ success: false, error: "Agent not found" });
+      expect(manager.steer).not.toHaveBeenCalled();
+    });
+
+    it("refuses to steer another agent's nested child, like stop", async () => {
+      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(
+        makeRecord({ parentAgentId: "agent-1" }),
+      );
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st7", reply);
+      events.emit("subagents:rpc:steer", {
+        requestId: "req-st7",
+        agentId: "agent-child",
+        message: "nudge",
+      });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({
+        success: false,
+        error: "Agent is owned by another agent or workflow",
+      });
+      expect(manager.steer).not.toHaveBeenCalled();
+    });
+
+    it("refuses to steer a workflow's agent, like stop", async () => {
+      (manager.getRecord as ReturnType<typeof vi.fn>).mockReturnValue(
+        makeRecord({ workflowId: "wf-1" }),
+      );
+      registerRpcHandlers(deps);
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st8", reply);
+      events.emit("subagents:rpc:steer", {
+        requestId: "req-st8",
+        agentId: "agent-wf",
+        message: "nudge",
+      });
+
+      await vi.waitFor(() => expect(reply).toHaveBeenCalled());
+      expect(reply).toHaveBeenCalledWith({
+        success: false,
+        error: "Agent is owned by another agent or workflow",
+      });
+      expect(manager.steer).not.toHaveBeenCalled();
+    });
+
+    it("unsub stops responding to steer requests", async () => {
+      const { unsubSteer } = registerRpcHandlers(deps);
+      unsubSteer();
+
+      const reply = vi.fn();
+      events.on("subagents:rpc:steer:reply:req-st9", reply);
+      events.emit("subagents:rpc:steer", {
+        requestId: "req-st9",
+        agentId: "agent-42",
+        message: "nudge",
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(reply).not.toHaveBeenCalled();
+      expect(manager.steer).not.toHaveBeenCalled();
+    });
+  });
+
+  // --- handle ---
+
+  describe("RpcHandle", () => {
+    it("returns the three new unsubscribe functions alongside the existing ones", () => {
+      const handle = registerRpcHandlers(deps);
+      expect(typeof handle.unsubGet).toBe("function");
+      expect(typeof handle.unsubList).toBe("function");
+      expect(typeof handle.unsubSteer).toBe("function");
     });
   });
 
